@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>mTorrent</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='2' fill='%232f9e44'/%3E%3Cpath d='M8 3v7M5 8l3 3 3-3' fill='none' stroke='white' stroke-width='1.6'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div id="app">
+  <div id="banner" class="banner hidden"></div>
+  <header class="toolbar">
+    <button type="button" class="tool" id="btn-add-file" title="Добавить торрент-файл">
+      <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="#e7f0fb" stroke="#2463b0" stroke-width="1.1" d="M3.2 1.6h6l3.6 3.6v9.2H3.2z"/><path stroke="#2463b0" stroke-width="1.1" d="M9.2 1.6v3.6h3.6M8 7.6v4.2M5.9 9.7h4.2"/></svg>
+    </button>
+    <button type="button" class="tool" id="btn-add-magnet" title="Добавить magnet-ссылку">
+      <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="#d24a43" d="M3.2 8h2.5v5H3.2zM10.3 8H12.8v5h-2.5z"/><path fill="none" stroke="#333" stroke-width="1.5" d="M4.4 8V5.3a3.6 3.6 0 0 1 7.2 0V8"/></svg>
+    </button>
+    <span class="sep"></span>
+    <button type="button" class="tool" id="btn-pause" title="Пауза" disabled>
+      <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="#333" d="M4.4 2.6h2.3v10.8H4.4zM9.3 2.6h2.3v10.8H9.3z"/></svg>
+    </button>
+    <button type="button" class="tool" id="btn-resume" title="Продолжить" disabled>
+      <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="#2f9e44" d="M5 2.8l8 5.2-8 5.2z"/></svg>
+    </button>
+    <button type="button" class="tool" id="btn-force" title="Запустить принудительно" disabled>
+      <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="#2f9e44" d="M1.6 3l5.2 5-5.2 5z"/><path fill="#1f7a34" d="M8 3l5.6 5L8 13z"/></svg>
+    </button>
+    <button type="button" class="tool" id="btn-remove" title="Удалить" disabled>
+      <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="none" stroke="#b42318" stroke-width="1.3" d="M3.4 4.5h9.2M6.1 4.5V3h3.8v1.5M5.1 4.5l.6 8.8h4.6l.6-8.8"/></svg>
+    </button>
+    <span class="sep"></span>
+    <button type="button" class="tool text" id="btn-open" title="Открыть выбранный файл" disabled>Открыть</button>
+    <button type="button" class="tool" id="btn-folder" title="Показать в папке" disabled>
+      <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="#f6c445" stroke="#c29512" stroke-width="1" d="M1.8 4.3h4.1l1.3 1.4H14.2v7.1H1.8z"/></svg>
+    </button>
+    <button type="button" class="tool text" id="btn-link" title="Скопировать magnet-ссылку" disabled>Ссылка</button>
+    <label class="search">Поиск <input id="search" type="search" placeholder="Имя раздачи" autocomplete="off" spellcheck="false"></label>
+    <button type="button" class="tool" id="btn-settings" title="Настройки">
+      <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path stroke="#333" stroke-width="1.3" d="M2 4.5h12M2 8h12M2 11.5h12"/><circle cx="6" cy="4.5" r="1.35" fill="#fff" stroke="#333"/><circle cx="11" cy="8" r="1.35" fill="#fff" stroke="#333"/><circle cx="7" cy="11.5" r="1.35" fill="#fff" stroke="#333"/></svg>
+    </button>
+    <button type="button" class="tool text" id="btn-quit" title="Остановить mTorrent">Выход</button>
+  </header>
+
+  <div id="split" class="split">
+    <div id="torrents" class="pane">
+      <table class="grid" id="torrent-table">
+        <colgroup>
+          <col style="width:42px">
+          <col>
+          <col style="width:84px">
+          <col style="width:210px">
+          <col style="width:92px">
+          <col style="width:92px">
+          <col style="width:88px">
+          <col style="width:118px">
+        </colgroup>
+        <thead>
+          <tr>
+            <th class="num">№</th>
+            <th data-key="name">Имя</th>
+            <th class="right" data-key="total">Размер</th>
+            <th data-key="progress">Состояние</th>
+            <th class="right" data-key="downSpeed">Загрузка</th>
+            <th class="right" data-key="timeSort" title="Пока качается — сколько осталось. Когда раздаётся — рейтинг отдачи">Время</th>
+            <th class="right" data-key="seeds">Сиды/Пиры</th>
+            <th class="right" data-key="added">Добавлено</th>
+          </tr>
+        </thead>
+        <tbody id="torrent-body"></tbody>
+      </table>
+    </div>
+    <div id="resizer" class="resizer" title="Потяните, чтобы изменить высоту"></div>
+    <section class="details">
+      <div class="tabs">
+        <button type="button" class="tab active" data-tab="files">Файлы</button>
+        <button type="button" class="tab" data-tab="info">Информация</button>
+        <button type="button" class="tab" data-tab="peers">Пиры</button>
+        <button type="button" class="tab" data-tab="trackers">Трекеры</button>
+      </div>
+      <div class="tabbody">
+        <div id="tab-files" class="tabpane">
+          <table class="grid" id="file-table">
+            <colgroup>
+              <col>
+              <col style="width:92px">
+              <col style="width:92px">
+              <col style="width:130px">
+              <col style="width:72px">
+              <col style="width:92px">
+            </colgroup>
+            <thead>
+              <tr>
+                <th>Путь</th>
+                <th class="right">Размер</th>
+                <th class="right">Готово</th>
+                <th>%</th>
+                <th class="right">Части</th>
+                <th>Приоритет</th>
+              </tr>
+            </thead>
+            <tbody id="file-body"></tbody>
+          </table>
+        </div>
+        <div id="tab-info" class="tabpane hidden"><div id="info-body"></div></div>
+        <div id="tab-peers" class="tabpane hidden">
+          <table class="grid" id="peer-table">
+            <colgroup>
+              <col style="width:180px">
+              <col>
+              <col style="width:90px">
+              <col style="width:90px">
+              <col style="width:60px">
+            </colgroup>
+            <thead>
+              <tr>
+                <th>Адрес</th>
+                <th>Клиент</th>
+                <th class="right">↓</th>
+                <th class="right">↑</th>
+                <th>Сид</th>
+              </tr>
+            </thead>
+            <tbody id="peer-body"></tbody>
+          </table>
+        </div>
+        <div id="tab-trackers" class="tabpane hidden">
+          <table class="grid" id="tracker-table">
+            <thead><tr><th>Трекер</th></tr></thead>
+            <tbody id="tracker-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <footer class="statusbar">
+    <span id="st-speed">↓ 0 Б/с    ↑ 0 Б/с</span>
+    <span id="st-path" class="st-path" title="Открыть папку загрузок"></span>
+    <span id="st-hint">Двойной щелчок по файлу — открыть</span>
+    <span id="st-count">Раздач: 0</span>
+  </footer>
+</div>
+
+<input type="file" id="file-input" accept=".torrent,application/x-bittorrent" multiple hidden>
+
+<div id="dlg-magnet" class="modal hidden">
+  <form class="dialog" id="form-magnet">
+    <div class="dialog-title">Magnet-ссылка</div>
+    <textarea id="magnet-text" rows="5" placeholder="magnet:?xt=urn:btih:…" spellcheck="false" required></textarea>
+    <div class="dialog-actions">
+      <button type="button" class="plain" id="magnet-cancel">Отмена</button>
+      <button type="submit" class="primary">Добавить</button>
+    </div>
+  </form>
+</div>
+
+<div id="dlg-delete" class="modal hidden">
+  <form class="dialog" id="form-delete">
+    <div class="dialog-title">Удалить раздачу</div>
+    <p id="delete-text"></p>
+    <label class="check"><input type="checkbox" id="delete-files"> Удалить скачанные файлы с диска</label>
+    <div class="dialog-actions">
+      <button type="button" class="plain" id="delete-cancel">Отмена</button>
+      <button type="submit" class="danger">Удалить</button>
+    </div>
+  </form>
+</div>
+
+<div id="dlg-partial" class="modal hidden">
+  <form class="dialog" id="form-partial">
+    <div class="dialog-title">Файл ещё скачивается</div>
+    <p id="partial-text"></p>
+    <div class="dialog-actions">
+      <button type="button" class="plain" id="partial-cancel">Отмена</button>
+      <button type="submit" class="primary" id="partial-ok">Открыть всё равно</button>
+    </div>
+  </form>
+</div>
+
+<div id="dlg-settings" class="modal hidden">
+  <form class="dialog" id="form-settings">
+    <div class="dialog-title">Настройки</div>
+    <label class="field">Папка загрузок
+      <div class="row">
+        <input id="set-path" type="text" spellcheck="false" required>
+        <button type="button" class="plain" id="set-browse">Обзор…</button>
+      </div>
+    </label>
+    <p class="note">Новая папка действует на раздачи, которые вы добавите после сохранения. Уже скачанное остаётся на месте.</p>
+    <div class="limits">
+      <label>Загрузка, КБ/с <input id="set-down" type="number" min="0" step="1" value="0"></label>
+      <label>Отдача, КБ/с <input id="set-up" type="number" min="0" step="1" value="0"></label>
+    </div>
+    <p class="note">0 — без ограничения.</p>
+    <p class="note" id="set-engine"></p>
+    <div class="dialog-actions">
+      <button type="button" class="plain" id="set-cancel">Отмена</button>
+      <button type="submit" class="primary">Сохранить</button>
+    </div>
+  </form>
+</div>
+
+<div id="menu" class="menu hidden"></div>
+<div id="drop" class="drop hidden">Отпустите торрент-файл, чтобы добавить</div>
+<script src="/app.js"></script>
+</body>
+</html>

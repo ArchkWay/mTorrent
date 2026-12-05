@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Runtime data and downloads
+data/
+Downloads/
+
+# Build output
+shell/bin/
+shell/obj/
+win/
+
+# Bundled third-party binary (fetched at runtime if missing)
+bin/*.exe
+
+# IDE
+.vs/
+.idea/
+*.user
