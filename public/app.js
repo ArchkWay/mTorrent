@@ -438,7 +438,7 @@ async function poll() {
     hideBanner();
     applyState(data);
   } catch (_err) {
-    if (!dead) showBanner("Нет связи с mTorrent. Если окно консоли закрыто, запустите start.bat ещё раз.");
+    if (!dead) showBanner("Нет связи с mTorrent. Запустите программу ещё раз.");
   } finally {
     polling = false;
   }

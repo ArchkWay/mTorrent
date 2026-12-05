@@ -28,10 +28,41 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+def is_frozen() -> bool:
+    return bool(getattr(sys, "frozen", False))
+
+
+def is_bundled() -> bool:
+    return is_frozen() or os.environ.get("MTORRENT_BUNDLED") == "1"
+
+
+def _home_dir() -> Path:
+    if is_bundled():
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home())
+        return Path(base) / "mTorrent"
+    return Path(__file__).resolve().parent
+
+
+def _public_dir(home: Path) -> Path:
+    if is_frozen():
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            return Path(meipass) / "public"
+    return Path(__file__).resolve().parent / "public"
+
+
+def default_download_dir() -> str:
+    if is_bundled():
+        downloads = Path.home() / "Downloads"
+        if downloads.is_dir():
+            return str(downloads)
+    return str(ROOT / "Downloads")
+
+
+ROOT = _home_dir()
+PUBLIC = _public_dir(ROOT)
 DATA = ROOT / "data"
 BIN = ROOT / "bin"
-PUBLIC = ROOT / "public"
 
 ARIA2_FALLBACK = (
     "https://github.com/aria2/aria2/releases/download/release-1.37.0/"
@@ -161,7 +192,7 @@ def validate_download_path(path: str, empty_message: str = "Укажите па�
 def load_library() -> None:
     global lib
     lib = {
-        "downloadPath": str(ROOT / "Downloads"),
+        "downloadPath": default_download_dir(),
         "torrentPath": "",
         "downLimitKB": 0,
         "upLimitKB": 0,
@@ -195,7 +226,7 @@ def load_library() -> None:
         lib["downloadPath"] = validate_download_path(lib["downloadPath"], "Укажите папку для файлов")
     except Exception as exc:
         log(f"папка загрузок сброшена ({exc})")
-        lib["downloadPath"] = validate_download_path(str(ROOT / "Downloads"), "Укажите папку для файлов")
+        lib["downloadPath"] = validate_download_path(default_download_dir(), "Укажите папку для файлов")
     if not lib["torrentPath"]:
         legacy = os.path.join(lib["downloadPath"], "trnts")
         lib["torrentPath"] = legacy if os.path.isdir(legacy) else os.path.join(lib["downloadPath"], "torrents")
@@ -1398,6 +1429,14 @@ def ensure_aria2() -> Path:
     if exe.exists() and exe.stat().st_size > 100_000:
         return exe
     BIN.mkdir(parents=True, exist_ok=True)
+    bundled = Path(__file__).resolve().parent / "bin" / "aria2c.exe"
+    if bundled.is_file() and bundled.stat().st_size > 100_000:
+        exe.write_bytes(bundled.read_bytes())
+        license_file = bundled.parent / "ARIA2-LICENSE.txt"
+        if license_file.is_file():
+            (BIN / "ARIA2-LICENSE.txt").write_bytes(license_file.read_bytes())
+        log("aria2 готов")
+        return exe
     log("Скачиваю движок aria2 (один раз)…")
     data = download_bytes(resolve_aria2_url())
     if data[:2] != b"PK":
@@ -1415,6 +1454,17 @@ def ensure_aria2() -> Path:
                 break
     log("aria2 готов")
     return exe
+
+
+def preferred_port() -> int:
+    raw = os.environ.get("MTORRENT_PORT", "").strip()
+    try:
+        port = int(raw)
+    except ValueError:
+        port = 17373
+    if port < 1 or port > 65535:
+        return 17373
+    return port
 
 
 def free_port(start: int) -> int:
@@ -1534,7 +1584,7 @@ def detect_existing():
             candidates.append(int(port_file.read_text(encoding="ascii").strip()))
         except Exception:
             pass
-    candidates.append(17373)
+    candidates.append(preferred_port())
     seen = set()
     for port in candidates:
         if port in seen:
@@ -1911,20 +1961,39 @@ def send_launch_files(port: int, files: list[str]) -> None:
             log(f"не удалось открыть {os.path.basename(path)}: {exc}")
 
 
+def tell_user(message: str) -> None:
+    log(message)
+    if os.name != "nt" or not is_bundled():
+        return
+    try:
+        ctypes.windll.user32.MessageBoxW(None, str(message), "mTorrent", 0x10)
+    except Exception:
+        pass
+
+
 def register_torrent_association() -> None:
     if os.name != "nt":
         return
     import winreg
-    exe = ROOT / "win" / "mTorrent.exe"
-    pyw = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "pyw.exe")
-    if not os.path.isfile(pyw):
-        pyw = "pyw.exe"
-    if exe.is_file():
-        command = f'"{exe}" "%1"'
-        icon = str(exe)
+    launcher = os.environ.get("MTORRENT_LAUNCHER", "").strip().strip('"')
+    if launcher and os.path.isfile(launcher):
+        command = f'"{Path(launcher).resolve()}" "%1"'
+        icon = str(Path(launcher).resolve())
+    elif is_frozen():
+        exe_path = str(Path(sys.executable).resolve())
+        command = f'"{exe_path}" "%1"'
+        icon = exe_path
     else:
-        command = f'"{pyw}" -3 "{ROOT / "app.py"}" "%1"'
-        icon = pyw + ",0"
+        exe = Path(__file__).resolve().parent / "win" / "mTorrent.exe"
+        pyw = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "pyw.exe")
+        if not os.path.isfile(pyw):
+            pyw = "pyw.exe"
+        if exe.is_file():
+            command = f'"{exe}" "%1"'
+            icon = str(exe)
+        else:
+            command = f'"{pyw}" -3 "{Path(__file__).resolve()}" "%1"'
+            icon = pyw + ",0"
     progid = "mTorrent.torrent"
     try:
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\.torrent") as key:
@@ -1954,7 +2023,8 @@ def main() -> int:
     DATA.mkdir(parents=True, exist_ok=True)
     BIN.mkdir(parents=True, exist_ok=True)
     trim_log()
-    register_torrent_association()
+    if os.environ.get("MTORRENT_NO_REGISTER") != "1":
+        register_torrent_association()
     files = torrent_launch_args()
     load_library()
     existing = detect_existing()
@@ -1967,8 +2037,7 @@ def main() -> int:
     try:
         ENGINE_VERSION = boot_engine()
     except Exception as exc:
-        log(str(exc))
-        log("Запуск не удался.")
+        tell_user(str(exc) + "\n\nЗапуск не удался.")
         return 1
     log(f"aria2 {ENGINE_VERSION}")
     try:
@@ -1977,15 +2046,16 @@ def main() -> int:
         log(f"лимиты: {exc}")
     install_ctrl_handler()
     try:
-        port = free_port(17373)
+        port = free_port(preferred_port())
         start_http(port)
     except Exception as exc:
-        log(str(exc))
+        tell_user(str(exc))
         request_stop()
         return 1
     (DATA / "port.txt").write_text(str(port), encoding="ascii")
     log(f"http://127.0.0.1:{port}/")
-    log("Закройте это окно или нажмите «Выход», чтобы остановить загрузки.")
+    if not is_bundled():
+        log("Закройте это окно или нажмите «Выход», чтобы остановить загрузки.")
     send_launch_files(port, files)
     if os.environ.get("MTORRENT_NO_BROWSER") != "1":
         open_ui(port)

@@ -18,3 +18,10 @@ bin/*.exe
 .vs/
 .idea/
 *.user
+
+# Собранный установщик
+build/
+dist/
+pack/stage/
+pack/app.zip
+*.spec
