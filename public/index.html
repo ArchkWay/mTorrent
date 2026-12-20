@@ -43,6 +43,12 @@
     <button type="button" class="tool text" id="btn-quit" title="Остановить mTorrent">Выход</button>
   </header>
 
+  <div id="queuebar" class="queuebar hidden">
+    <span class="queuebar-label" title="Правый щелчок по раздаче — добавить или передвинуть. Ctrl+Alt+стрелки — выше и ниже.">Очередь</span>
+    <div id="queuebar-list" class="queuebar-list"></div>
+    <span id="queuebar-meta" class="queuebar-meta"></span>
+  </div>
+
   <div id="split" class="split">
     <div id="torrents" class="pane">
       <table class="grid" id="torrent-table">
@@ -192,8 +198,9 @@
     <div class="limits">
       <label>Загрузка, КБ/с <input id="set-down" type="number" min="0" step="1" value="0"></label>
       <label>Отдача, КБ/с <input id="set-up" type="number" min="0" step="1" value="0"></label>
+      <label>Из очереди сразу <input id="set-queue" type="number" min="1" max="10" step="1" value="1"></label>
     </div>
-    <p class="note">0 — без ограничения.</p>
+    <p class="note">0 в скорости — без ограничения. «Из очереди сразу» — сколько раздач из очереди качаются одновременно, остальные ждут своего номера. Раздачи вне очереди запускаются сразу. Если нужны не все файлы, в меню раздачи есть «Остальное не качать»: статус станет «Скачано нужное», и такая раздача больше не занимает очередь.</p>
     <p class="note" id="set-engine"></p>
     <div class="dialog-actions">
       <button type="button" class="plain" id="set-cancel">Отмена</button>

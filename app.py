@@ -74,7 +74,7 @@ FULL_KEYS = [
     "downloadSpeed", "uploadSpeed", "infoHash", "numSeeders", "seeder",
     "pieceLength", "numPieces", "connections", "errorCode", "errorMessage",
     "dir", "bittorrent", "followedBy", "following",
-    "verifiedLength", "verifyIntegrityPending",
+    "verifiedLength", "verifyIntegrityPending", "files",
 ]
 
 AZ_CLIENTS = {
@@ -159,6 +159,356 @@ def is_true(value) -> bool:
     return value is True or value == 1 or value == "true" or value == "1"
 
 
+def queue_key_for(gid: str, info_hash: str) -> str:
+    info_hash = (info_hash or "").lower()
+    if re.fullmatch(r"[0-9a-f]{40}", info_hash):
+        return info_hash
+    gid = (gid or "").lower()
+    if re.fullmatch(r"[0-9a-f]{1,32}", gid):
+        return "gid:" + gid
+    return ""
+
+
+def valid_queue_key(key: str) -> bool:
+    return bool(
+        re.fullmatch(r"[0-9a-f]{40}", key or "")
+        or re.fullmatch(r"gid:[0-9a-f]{1,32}", key or "")
+    )
+
+
+def clean_queue(raw) -> list:
+    if not isinstance(raw, list):
+        return []
+    seen = set()
+    order = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        key = item.strip().lower()
+        if not valid_queue_key(key) or key in seen:
+            continue
+        seen.add(key)
+        order.append(key)
+    return order
+
+
+def clean_user_paused(raw) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    paused = {}
+    for key, value in raw.items():
+        if not value or not isinstance(key, str):
+            continue
+        item = key.strip().lower()
+        if valid_queue_key(item):
+            paused[item] = True
+    return paused
+
+
+def clean_downloaded(raw) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    kept = {}
+    for key, value in raw.items():
+        if not isinstance(key, str):
+            continue
+        item = key.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{40}", item):
+            continue
+        try:
+            kept[item] = float(value)
+        except (TypeError, ValueError):
+            kept[item] = 0.0
+    return kept
+
+
+def downloaded_map() -> dict:
+    raw = lib.get("downloaded")
+    if not isinstance(raw, dict):
+        raw = {}
+        lib["downloaded"] = raw
+    return raw
+
+
+def is_downloaded(info_hash: str) -> bool:
+    return bool(info_hash) and info_hash.lower() in downloaded_map()
+
+
+def queue_slots() -> int:
+    try:
+        slots = int(lib.get("queueSlots") or 1)
+    except (TypeError, ValueError):
+        return 1
+    if isinstance(lib.get("queueSlots"), bool):
+        return 1
+    if slots < 1:
+        return 1
+    if slots > 10:
+        return 10
+    return slots
+
+
+def queue_list() -> list:
+    order = lib.get("queue")
+    if not isinstance(order, list):
+        order = []
+        lib["queue"] = order
+    return order
+
+
+def user_paused_map() -> dict:
+    paused = lib.get("userPaused")
+    if not isinstance(paused, dict):
+        paused = {}
+        lib["userPaused"] = paused
+    return paused
+
+
+def remember_queue_identity(gid: str, info_hash: str) -> str:
+    global library_dirty
+    key = queue_key_for(gid, info_hash)
+    gid_key = queue_key_for(gid, "")
+    if not key:
+        return ""
+    if not gid_key or gid_key == key:
+        return key
+    order = queue_list()
+    if gid_key in order:
+        if key in order:
+            order.remove(gid_key)
+        else:
+            order[order.index(gid_key)] = key
+        library_dirty = True
+    paused = user_paused_map()
+    if gid_key in paused:
+        paused.pop(gid_key, None)
+        paused[key] = True
+        library_dirty = True
+    return key
+
+
+def drop_queue_keys(gid: str, info_hash: str) -> None:
+    global library_dirty
+    keys = set()
+    for key in (queue_key_for(gid, ""), queue_key_for("", info_hash)):
+        if key:
+            keys.add(key)
+    if not keys:
+        return
+    order = queue_list()
+    kept = [key for key in order if key not in keys]
+    if len(kept) != len(order):
+        order[:] = kept
+        library_dirty = True
+    paused = user_paused_map()
+    for key in keys:
+        if key in paused:
+            paused.pop(key, None)
+            library_dirty = True
+
+
+def torrent_finished(st: dict) -> bool:
+    status = st.get("status") or ""
+    if status in ("complete", "removed"):
+        return True
+    info_hash = (st.get("infoHash") or "").lower()
+    if is_downloaded(info_hash):
+        return True
+    if partial_ready(st):
+        return True
+    total, done = display_lengths(st)
+    return total > 0 and done >= total
+
+
+_STATUS_RANK = {"active": 4, "waiting": 3, "paused": 2, "complete": 2, "error": 1, "removed": 0}
+
+
+def prefer_state(current: dict | None, incoming: dict) -> dict:
+    if current is None:
+        return incoming
+    current_rank = _STATUS_RANK.get(current.get("status") or "", 0)
+    incoming_rank = _STATUS_RANK.get(incoming.get("status") or "", 0)
+    if incoming_rank > current_rank:
+        return incoming
+    return current
+
+
+def index_queue_states(states: list) -> dict:
+    by_key = {}
+    for st in states:
+        if not isinstance(st, dict):
+            continue
+        gid = str(st.get("gid") or "")
+        info_hash = str(st.get("infoHash") or "")
+        key = remember_queue_identity(gid, info_hash)
+        st["_qkey"] = key
+        if key:
+            by_key[key] = prefer_state(by_key.get(key), st)
+        gid_key = queue_key_for(gid, "")
+        if gid_key and gid_key != key:
+            by_key[gid_key] = prefer_state(by_key.get(gid_key), st)
+    return by_key
+
+
+def prune_queue(by_key: dict) -> list:
+    """Снимает с очереди уже скачанное. Ключ без раздачи в этом снимке не удаляет — список движка бывает пустым на старте."""
+    global library_dirty
+    order = queue_list()
+    kept = []
+    seen = set()
+    visible = []
+    for key in order:
+        if key in seen:
+            continue
+        seen.add(key)
+        st = by_key.get(key)
+        if st is not None and torrent_finished(st):
+            continue
+        kept.append(key)
+        if st is not None:
+            visible.append(key)
+    if kept != order:
+        order[:] = kept
+        library_dirty = True
+    return visible
+
+
+def queue_plan(order: list, meta: dict, slots: int) -> dict:
+    running = []
+    holding = []
+    limit = slots if slots > 0 else 1
+    for key in order:
+        info = meta.get(key) or {}
+        if info.get("forced") or info.get("userPaused") or info.get("error") or info.get("checking"):
+            continue
+        if len(running) < limit:
+            running.append(key)
+        else:
+            holding.append(key)
+    return {
+        "running": running,
+        "holding": holding,
+        "pos": {key: index + 1 for index, key in enumerate(order)},
+    }
+
+
+def move_queue(order: list, key: str, op: str) -> list:
+    items = list(order)
+    if key not in items:
+        return items
+    index = items.index(key)
+    items.pop(index)
+    if op == "up":
+        index = max(0, index - 1)
+    elif op == "down":
+        index = min(len(items), index + 1)
+    elif op == "top":
+        index = 0
+    else:
+        index = len(items)
+    items.insert(index, key)
+    return items
+
+
+def reconcile_queue(states: list) -> dict:
+    """Первые слоты очереди качаются, остальные ждут. Пауза и принудительный старт учитываются отдельно."""
+    actions = []
+    with lock:
+        by_key = index_queue_states(states)
+        order = prune_queue(by_key)
+        paused = user_paused_map()
+        forced = lib.get("forced") or {}
+        meta = {}
+        for key in order:
+            st = by_key.get(key)
+            if st is None:
+                continue
+            info_hash = (st.get("infoHash") or "").lower()
+            meta[key] = {
+                "forced": bool(info_hash and forced.get(info_hash)),
+                "userPaused": bool(paused.get(key)),
+                "error": (st.get("status") or "") == "error",
+                "checking": is_true(st.get("verifyIntegrityPending")),
+            }
+        plan = queue_plan(order, meta, queue_slots())
+        running = set(plan["running"])
+        holding = set(plan["holding"])
+        for key in order:
+            st = by_key.get(key)
+            if st is None:
+                continue
+            gid = str(st.get("gid") or "")
+            status = st.get("status") or ""
+            info_hash = (st.get("infoHash") or "").lower()
+            if not gid:
+                continue
+            if key in running and status == "paused":
+                actions.append(("aria2.unpause", gid, key, info_hash))
+                st["status"] = "waiting"
+            elif key in holding and status in ("active", "waiting"):
+                actions.append(("aria2.forcePause", gid, key, info_hash))
+                st["status"] = "paused"
+        for key, flag in list(paused.items()):
+            if not flag:
+                continue
+            st = by_key.get(key)
+            if st is None or torrent_finished(st):
+                continue
+            status = st.get("status") or ""
+            if status not in ("active", "waiting"):
+                continue
+            gid = str(st.get("gid") or "")
+            info_hash = (st.get("infoHash") or "").lower()
+            if not gid or (info_hash and forced.get(info_hash)):
+                continue
+            if any(item[0] == "aria2.forcePause" and item[1] == gid for item in actions):
+                continue
+            actions.append(("aria2.forcePause", gid, key, info_hash))
+            st["status"] = "paused"
+        plan["userPaused"] = [key for key, flag in paused.items() if flag]
+        planned = list(actions)
+    for method, gid, key, info_hash in planned:
+        with lock:
+            if method == "aria2.forcePause" and info_hash and (lib.get("forced") or {}).get(info_hash):
+                continue
+            if method == "aria2.unpause" and user_paused_map().get(key):
+                continue
+        try:
+            rpc(method, [gid])
+        except EngineError as exc:
+            log(f"очередь: {method} {gid} {exc}")
+    return plan
+
+
+def stamp_queue(item: dict, st: dict, plan: dict) -> None:
+    key = str(st.get("_qkey") or "")
+    pos = int((plan.get("pos") or {}).get(key) or 0)
+    item["queue"] = pos
+    if not pos:
+        item["queueRun"] = False
+        return
+    status = st.get("status") or ""
+    holding = set(plan.get("holding") or [])
+    user_paused = set(plan.get("userPaused") or [])
+    active = status == "active" and item.get("kind") in ("down", "stalled", "meta")
+    item["queueRun"] = bool(active and key not in holding and key not in user_paused)
+    forced = bool((lib.get("forced") or {}).get((item.get("infoHash") or "").lower()))
+    prefix = "[F] " if forced else ""
+    if key in user_paused and item.get("kind") == "paused":
+        item["label"] = f"{prefix}Пауза · очередь {pos}"
+        return
+    if item.get("kind") in ("error", "check", "seed", "seed-idle", "partial"):
+        return
+    if key in holding or status in ("paused", "waiting") or item.get("kind") == "queue":
+        if active:
+            return
+        item["kind"] = "queue"
+        item["label"] = f"{prefix}В очереди · {pos}"
+        if item.get("progress", 0) < 100:
+            eta = item.get("eta")
+            item["timeSort"] = eta if eta is not None else 10 ** 12
+
+
 def tail_text(path: Path, limit: int = 30) -> str:
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -203,6 +553,10 @@ def load_library() -> None:
         "torrentFiles": {},
         "captions": {},
         "forced": {},
+        "queue": [],
+        "userPaused": {},
+        "queueSlots": 1,
+        "downloaded": {},
     }
     path = DATA / "library.json"
     saved = None
@@ -222,6 +576,13 @@ def load_library() -> None:
         for key in ("added", "names", "magnets", "traffic", "torrentFiles", "captions", "forced"):
             if isinstance(saved.get(key), dict):
                 lib[key] = saved[key]
+        lib["queue"] = clean_queue(saved.get("queue"))
+        lib["userPaused"] = clean_user_paused(saved.get("userPaused"))
+        lib["downloaded"] = clean_downloaded(saved.get("downloaded"))
+        slots = saved.get("queueSlots", 1)
+        if isinstance(slots, bool) or not isinstance(slots, int):
+            slots = 1
+        lib["queueSlots"] = min(10, max(1, slots))
     try:
         lib["downloadPath"] = validate_download_path(lib["downloadPath"], "Укажите папку для файлов")
     except Exception as exc:
@@ -258,6 +619,10 @@ def save_library(force: bool = False) -> None:
             "torrentFiles": lib.get("torrentFiles") or {},
             "captions": lib.get("captions") or {},
             "forced": lib.get("forced") or {},
+            "queue": list(lib.get("queue") or []),
+            "userPaused": dict(lib.get("userPaused") or {}),
+            "queueSlots": queue_slots(),
+            "downloaded": dict(downloaded_map()),
         }
         tmp = DATA / "library.tmp"
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -303,6 +668,7 @@ def forget(gid: str, info_hash: str) -> None:
                 if key in bucket:
                     bucket.pop(key, None)
                     library_dirty = True
+        drop_queue_keys(gid, info_hash)
 
 
 def set_caption(gid: str, info_hash: str, caption: str) -> None:
@@ -532,6 +898,16 @@ def rpc(method: str, params=None, timeout: float = 8):
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            payload = json.loads(exc.read().decode("utf-8", "replace"))
+            err = payload.get("error") if isinstance(payload, dict) else None
+            if isinstance(err, dict):
+                detail = str(err.get("message") or "")
+        except Exception:
+            detail = ""
+        raise EngineError(detail or str(exc)) from exc
     except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
         raise EngineError(str(exc)) from exc
     if isinstance(body, dict) and body.get("error"):
@@ -592,7 +968,11 @@ def classify(st: dict):
     if is_true(st.get("verifyIntegrityPending")):
         label = f"Проверка {progress:.1f}%" if total else "Проверка"
         return "check", label, progress
+    if partial_ready(st):
+        return "partial", "Скачано нужное", progress
     if status == "waiting":
+        if complete:
+            return "seed-idle", "Завершено", 100.0
         return "queue", ("В очереди раздачи" if seeder else "В очереди"), progress
     if status == "paused":
         if complete:
@@ -630,18 +1010,412 @@ def display_rel(dirpath: str, name: str, full: str) -> str:
     return rel
 
 
+_kernel32 = None
+if os.name == "nt":
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.GetCompressedFileSizeW.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_uint)]
+    _kernel32.GetCompressedFileSizeW.restype = ctypes.c_uint
+
+
+def allocated_size(path: str):
+    """Сколько байт файл реально занимает.
+
+    У разреженного файла обычный размер — это его конец. Дыры от ещё не
+    скачанных кусков в этот размер входят, поэтому по нему прогресс врать будет.
+    """
+    if _kernel32 is not None:
+        high = ctypes.c_uint(0)
+        low = _kernel32.GetCompressedFileSizeW(str(path), ctypes.byref(high))
+        if low == 0xFFFFFFFF and ctypes.get_last_error() != 0:
+            return None
+        return (int(high.value) << 32) + int(low)
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    blocks = getattr(stat, "st_blocks", None)
+    if blocks is None:
+        return None
+    return int(blocks) * 512
+
+
+_control_cache = {"stamp": 0.0, "root": "", "items": {}}
+_layout_cache = {}
+_disk_cache = {}
+
+
+def read_control(path: str):
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return None
+    if len(data) < 36:
+        return None
+    try:
+        off = 0
+        version = int.from_bytes(data[off:off + 2], "big")
+        off += 2
+        if version != 1:
+            return None
+        off += 4
+        hash_len = int.from_bytes(data[off:off + 4], "big")
+        off += 4
+        if hash_len != 20 or off + hash_len + 24 > len(data):
+            return None
+        info_hash = data[off:off + hash_len].hex()
+        off += hash_len
+        piece = int.from_bytes(data[off:off + 4], "big")
+        off += 4
+        total = int.from_bytes(data[off:off + 8], "big")
+        off += 8
+        off += 8
+        bit_len = int.from_bytes(data[off:off + 4], "big")
+        off += 4
+        if piece <= 0 or total <= 0 or bit_len <= 0 or off + bit_len > len(data):
+            return None
+        bits = data[off:off + bit_len]
+        upload = int.from_bytes(data[off - 12:off - 4], "big")
+    except Exception:
+        return None
+    pieces = (total + piece - 1) // piece
+    done = 0
+    for index in range(pieces):
+        if index // 8 >= len(bits):
+            break
+        if bits[index // 8] & (0x80 >> (index % 8)):
+            start = index * piece
+            done += min(piece, total - start)
+    if done > total:
+        done = total
+    return {"hash": info_hash, "total": total, "done": done, "piece": piece, "upload": upload}
+
+
+def control_index() -> dict:
+    root = lib.get("downloadPath") or ""
+    now = time.time()
+    if _control_cache["root"] == root and now - _control_cache["stamp"] < 1.0:
+        return _control_cache["items"]
+    items = {}
+    try:
+        names = os.listdir(root) if root else []
+    except OSError:
+        names = []
+    for name in names:
+        if not name.endswith(".aria2"):
+            continue
+        parsed = read_control(os.path.join(root, name))
+        if parsed:
+            items[parsed["hash"]] = parsed
+    _control_cache["stamp"] = now
+    _control_cache["root"] = root
+    _control_cache["items"] = items
+    return items
+
+
+_torrent_index = {"stamp": 0.0, "paths": {}}
+
+
+def torrent_index() -> dict:
+    now = time.time()
+    if now - _torrent_index["stamp"] < 5.0 and _torrent_index["paths"]:
+        return _torrent_index["paths"]
+    found = {}
+    roots = []
+    for root in (lib.get("torrentPath") or "", lib.get("downloadPath") or ""):
+        if root and root not in roots:
+            roots.append(root)
+    for root in roots:
+        try:
+            names = os.listdir(root)
+        except OSError:
+            continue
+        for name in names:
+            if not name.lower().endswith(".torrent"):
+                continue
+            path = os.path.join(root, name)
+            try:
+                raw = Path(path).read_bytes()
+            except OSError:
+                continue
+            info_hash = torrent_infohash(raw)
+            if info_hash and info_hash not in found:
+                found[info_hash] = path
+    _torrent_index["stamp"] = now
+    _torrent_index["paths"] = found
+    return found
+
+
+def torrent_bytes(info_hash: str) -> bytes:
+    paths = []
+    known = (lib.get("torrentFiles") or {}).get(info_hash) or ""
+    if known:
+        paths.append(known)
+    root = lib.get("downloadPath") or ""
+    if root and info_hash:
+        paths.append(os.path.join(root, info_hash + ".torrent"))
+    indexed = torrent_index().get(info_hash) or ""
+    if indexed:
+        paths.append(indexed)
+    seen = set()
+    for path in paths:
+        if not path or path in seen or not os.path.isfile(path):
+            continue
+        seen.add(path)
+        try:
+            return Path(path).read_bytes()
+        except OSError:
+            continue
+    return b""
+
+
+def torrent_layout(info_hash: str):
+    if not re.fullmatch(r"[0-9a-f]{40}", info_hash or ""):
+        return None
+    cached = _layout_cache.get(info_hash)
+    if cached:
+        return cached
+    raw = torrent_bytes(info_hash)
+    layout = None
+    if raw:
+        try:
+            items, _end = _bdec(raw, 0)
+        except Exception:
+            items = None
+        info = None
+        if isinstance(items, list):
+            for key, value, _start, _stop in items:
+                if key == b"info" and isinstance(value, list):
+                    info = value
+                    break
+        if info:
+            name = ""
+            length = 0
+            files = []
+            for key, value, _start, _stop in info:
+                if key == b"name" and isinstance(value, bytes):
+                    name = value.decode("utf-8", errors="replace")
+                elif key == b"length":
+                    length = int(value or 0)
+                elif key == b"files" and isinstance(value, list):
+                    files = value
+            entries = []
+            total = 0
+            if files:
+                for entry in files:
+                    if not isinstance(entry, list):
+                        continue
+                    size = 0
+                    parts = []
+                    for key, value, _start, _stop in entry:
+                        if key == b"length":
+                            size = int(value or 0)
+                        elif key == b"path" and isinstance(value, list):
+                            parts = [
+                                part.decode("utf-8", errors="replace")
+                                for part in value
+                                if isinstance(part, bytes)
+                            ]
+                    if size > 0 and parts:
+                        entries.append((os.path.join(*parts), size))
+                        total += size
+            elif length > 0 and name:
+                entries.append((name, length))
+                total = length
+            if name and total > 0 and entries:
+                layout = (name, total, entries)
+    if layout:
+        _layout_cache[info_hash] = layout
+    return layout
+
+
+def disk_done_for_layout(info_hash: str, layout) -> int:
+    now = time.time()
+    hit = _disk_cache.get(info_hash)
+    if hit and now - hit[0] < 2.0:
+        return hit[1]
+    name, total, entries = layout
+    root = lib.get("downloadPath") or ""
+    base = os.path.join(root, name) if root else name
+    done = 0
+    if len(entries) == 1 and entries[0][0] == name:
+        done = disk_completed(base, entries[0][1], 0)
+    else:
+        for rel, length in entries:
+            done += disk_completed(os.path.join(base, rel), length, 0)
+    if total > 0 and done > total:
+        done = total
+    _disk_cache[info_hash] = (now, done)
+    return done
+
+
+def display_lengths(st: dict) -> tuple[int, int]:
+    total = as_int(st.get("totalLength"))
+    done = as_int(st.get("completedLength"))
+    if is_true(st.get("verifyIntegrityPending")) and total > 0:
+        return total, done
+    if total > 0 and done > 0:
+        return total, min(done, total)
+    info_hash = (st.get("infoHash") or "").lower()
+    local_total = 0
+    local_done = 0
+    ctrl = control_index().get(info_hash) if info_hash else None
+    if ctrl:
+        local_total = int(ctrl["total"])
+        local_done = int(ctrl["done"])
+        layout = torrent_layout(info_hash) if info_hash else None
+        if layout and 0 < local_done < local_total:
+            on_disk = disk_done_for_layout(info_hash, layout)
+            if on_disk < local_done:
+                local_done = on_disk
+    else:
+        layout = torrent_layout(info_hash) if info_hash else None
+        if layout:
+            local_total = int(layout[1])
+            local_done = disk_done_for_layout(info_hash, layout)
+        else:
+            for item in st.get("files") or []:
+                if not isinstance(item, dict):
+                    continue
+                length = as_int(item.get("length"))
+                local_total += length
+                local_done += disk_completed(item.get("path") or "", length, as_int(item.get("completedLength")))
+    if total <= 0:
+        total = local_total
+    if done <= 0 and local_done > 0:
+        done = local_done
+    if total > 0 and done > total:
+        done = total
+    return total, done
+
+
 def disk_completed(path: str, length: int, reported: int) -> int:
     if length > 0 and reported >= length:
         return reported
     if not path or not os.path.isfile(path):
         return reported
-    try:
-        size = os.path.getsize(path)
-    except OSError:
+    size = allocated_size(path)
+    if size is None:
         return reported
-    if length > 0:
-        size = min(size, length)
+    if length > 0 and size > length:
+        size = length
     return size if size > reported else reported
+
+
+def file_is_selected(item: dict) -> bool:
+    selected = item.get("selected", True)
+    return True if selected is None else is_true(selected)
+
+
+def file_done_bytes(item: dict) -> int:
+    length = as_int(item.get("length"))
+    return disk_completed(item.get("path") or "", length, as_int(item.get("completedLength")))
+
+
+def selection_info(st: dict) -> dict:
+    files = [item for item in (st.get("files") or []) if isinstance(item, dict)]
+    selected_indexes = []
+    complete_indexes = []
+    skipped = 0
+    selected_total = 0
+    selected_done = 0
+    for item in files:
+        index = as_int(item.get("index"))
+        if index <= 0:
+            continue
+        length = as_int(item.get("length"))
+        done = file_done_bytes(item)
+        complete = length > 0 and done >= length
+        if complete:
+            complete_indexes.append(index)
+        if file_is_selected(item):
+            selected_indexes.append(index)
+            selected_total += length
+            selected_done += min(done, length) if length > 0 else done
+        else:
+            skipped += 1
+    return {
+        "skipped": skipped,
+        "selected": len(selected_indexes),
+        "selected_indexes": selected_indexes,
+        "complete_indexes": complete_indexes,
+        "selected_total": selected_total,
+        "selected_done": selected_done,
+        "files": len(files),
+    }
+
+
+def partial_ready(st: dict) -> bool:
+    """Нужные файлы уже скачаны, остальные в раздаче пропускаются."""
+    if not isinstance(st, dict):
+        return False
+    info = selection_info(st)
+    if info["skipped"] <= 0 or info["selected"] <= 0 or info["selected_total"] <= 0:
+        return False
+    if info["selected_done"] >= info["selected_total"]:
+        return True
+    status = st.get("status") or ""
+    return status == "complete" or is_true(st.get("seeder"))
+
+
+def decode_bitfield(value) -> bytes | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        return bytes.fromhex(text)
+    except ValueError:
+        return None
+
+
+def bitfield_has_piece(raw: bytes, index: int) -> bool:
+    if index < 0 or index // 8 >= len(raw):
+        return False
+    return bool(raw[index // 8] & (0x80 >> (index % 8)))
+
+
+def file_piece_bytes(raw: bytes, num_pieces: int, piece: int, total: int, offset: int, length: int) -> int:
+    if piece <= 0 or length <= 0 or not raw:
+        return 0
+    limit = num_pieces if num_pieces > 0 else len(raw) * 8
+    start = offset // piece
+    end = (offset + length - 1) // piece
+    if start >= limit:
+        return 0
+    if end >= limit:
+        end = limit - 1
+    done = 0
+    for index in range(start, end + 1):
+        if not bitfield_has_piece(raw, index):
+            continue
+        piece_start = index * piece
+        piece_end = piece_start + piece
+        if total > 0 and piece_end > total:
+            piece_end = total
+        left = offset if offset > piece_start else piece_start
+        right = offset + length
+        if piece_end < right:
+            right = piece_end
+        if right > left:
+            done += right - left
+    return done
+
+
+def pieces_confirmed(st: dict, raw: bytes | None) -> bool:
+    if as_int(st.get("completedLength")) > 0 or as_int(st.get("verifiedLength")) > 0:
+        return True
+    if not raw:
+        return False
+    limit = as_int(st.get("numPieces"))
+    if limit <= 0:
+        limit = len(raw) * 8
+    else:
+        limit = min(limit, len(raw) * 8)
+    for index in range(limit):
+        if bitfield_has_piece(raw, index):
+            return True
+    return False
 
 
 def present_files(st: dict) -> list[dict]:
@@ -653,12 +1427,22 @@ def present_files(st: dict) -> list[dict]:
     if not name:
         name = stored_name(gid, info_hash)
     piece = as_int(st.get("pieceLength"))
+    num_pieces = as_int(st.get("numPieces"))
+    total = as_int(st.get("totalLength"))
+    raw = decode_bitfield(st.get("bitfield") or "")
+    confirmed = pieces_confirmed(st, raw)
     files = sorted(st.get("files") or [], key=lambda item: as_int(item.get("index")))
     offset = 0
     rows = []
     for item in files:
         length = as_int(item.get("length"))
-        completed = disk_completed(item.get("path") or "", length, as_int(item.get("completedLength")))
+        reported = as_int(item.get("completedLength"))
+        if confirmed and raw is not None and piece > 0 and length > 0:
+            completed = file_piece_bytes(raw, num_pieces, piece, total, offset, length)
+        elif confirmed:
+            completed = reported
+        else:
+            completed = disk_completed(item.get("path") or "", length, reported)
         parts = 0
         if piece > 0 and length > 0:
             start = offset // piece
@@ -729,15 +1513,30 @@ def present_torrent(st: dict) -> dict:
     if len(comment) > 2000:
         comment = comment[:2000]
     created = as_int(bt.get("creationDate"), 0) or None
-    total = as_int(st.get("totalLength"))
-    done = as_int(st.get("completedLength"))
+    total, done = display_lengths(st)
     session_up = as_int(st.get("uploadLength"))
     down_speed = as_int(st.get("downloadSpeed"))
     up_speed = as_int(st.get("uploadSpeed"))
     seeds = as_int(st.get("numSeeders"))
     conns = as_int(st.get("connections"))
     peers = max(conns - seeds, 0)
-    kind, label, progress = classify(st)
+    view = dict(st)
+    view["totalLength"] = total
+    view["completedLength"] = done
+    kind, label, progress = classify(view)
+    if partial_ready(st) and kind not in ("error", "check"):
+        kind = "partial"
+        label = "Скачано нужное"
+    if is_downloaded(info_hash) and kind != "error":
+        kind = "seed-idle"
+        label = "Закачан"
+        progress = 100.0
+        if total <= 0:
+            layout = torrent_layout(info_hash)
+            if layout:
+                total = int(layout[1])
+        if total > 0:
+            done = total
     if (lib.get("forced") or {}).get(info_hash):
         label = "[F] " + label
     uploaded = note_upload(gid, info_hash, session_up)
@@ -786,6 +1585,9 @@ def present_torrent(st: dict) -> dict:
         "created": created,
         "trackers": trackers[:80],
         "magnet": stored_magnet(gid, info_hash),
+        "queue": 0,
+        "queueRun": False,
+        "skipped": selection_info(st)["skipped"],
     }
 
 
@@ -818,10 +1620,25 @@ def iter_torrents() -> list[dict]:
 def build_state(focus_gid: str, with_peers: bool) -> dict:
     if aria_proc is not None and aria_proc.poll() is not None:
         raise EngineError("процесс остановился")
-    torrents = [present_torrent(st) for st in iter_torrents()]
+    raw = iter_torrents()
+    for st in raw:
+        remember_if_finished(st)
+    for st in raw:
+        total, done = display_lengths(st)
+        st["totalLength"] = total
+        st["completedLength"] = done
+    plan = reconcile_queue(raw)
+    torrents = []
+    for st in raw:
+        item = present_torrent(st)
+        stamp_queue(item, st, plan)
+        torrents.append(item)
     focus = None
     if focus_gid and any(item["gid"] == focus_gid for item in torrents):
-        detail = tell(focus_gid, summary_keys() + ["files"])
+        try:
+            detail = tell(focus_gid, summary_keys() + ["files", "bitfield"])
+        except EngineError:
+            detail = tell(focus_gid, summary_keys() + ["files"])
         focus = {"gid": focus_gid, "files": present_files(detail)}
         if with_peers:
             try:
@@ -837,6 +1654,7 @@ def build_state(focus_gid: str, with_peers: bool) -> dict:
         "downloadPath": lib["downloadPath"],
         "torrentPath": lib.get("torrentPath") or "",
         "limits": {"down": int(lib["downLimitKB"]), "up": int(lib["upLimitKB"])},
+        "queueSlots": queue_slots(),
         "global": {
             "down": as_int(stats.get("downloadSpeed")),
             "up": as_int(stats.get("uploadSpeed")),
@@ -970,7 +1788,7 @@ def add_magnet(body: dict) -> dict:
     if existing:
         return {"ok": True, "gid": existing, "duplicate": True}
     try:
-        gid = str(rpc("aria2.addUri", [[magnet], {"dir": lib["downloadPath"]}]))
+        gid = str(rpc("aria2.addUri", [[magnet], download_options(info_hash)]))
     except EngineError as exc:
         message = str(exc)
         log("addUri: " + message)
@@ -979,6 +1797,10 @@ def add_magnet(body: dict) -> dict:
             return {"ok": True, "gid": existing, "duplicate": True}
         raise ApiError(human_engine_error(message)) from exc
     remember(gid, info_hash, magnet_display_name(magnet) or None, magnet)
+    try:
+        apply_limits()
+    except EngineError as exc:
+        log("лимит очереди: " + str(exc))
     save_library(force=True)
     log("добавлен magnet " + info_hash[:12])
     return {"ok": True, "gid": gid, "duplicate": False}
@@ -1003,7 +1825,7 @@ def add_torrent(body: dict) -> dict:
             return {"ok": True, "gid": existing, "duplicate": True}
     encoded = base64.b64encode(raw).decode("ascii")
     try:
-        gid = str(rpc("aria2.addTorrent", [encoded, [], {"dir": lib["downloadPath"]}]))
+        gid = str(rpc("aria2.addTorrent", [encoded, [], download_options(info_hash)]))
     except EngineError as exc:
         message = str(exc)
         log("addTorrent: " + message)
@@ -1024,6 +1846,10 @@ def add_torrent(body: dict) -> dict:
             place_torrent_file(raw, info_hash, filename or hint)
         except OSError as exc:
             log("не удалось записать .torrent: " + str(exc))
+    try:
+        apply_limits()
+    except EngineError as exc:
+        log("лимит очереди: " + str(exc))
     save_library(force=True)
     log(f"добавлен торрент {hint or gid}")
     return {"ok": True, "gid": gid, "duplicate": False}
@@ -1035,13 +1861,19 @@ def pause(body: dict) -> dict:
     try:
         st = tell(gid, ["infoHash"])
         info_hash = (st.get("infoHash") or "").lower()
-        if info_hash and (lib.get("forced") or {}).pop(info_hash, None):
+        with lock:
+            key = remember_queue_identity(gid, info_hash)
+            if key:
+                user_paused_map()[key] = True
+            if info_hash:
+                (lib.get("forced") or {}).pop(info_hash, None)
             library_dirty = True
     except ApiError:
         pass
     try:
         rpc("aria2.forcePause", [gid])
     except EngineError as exc:
+        save_library(force=True)
         raise ApiError(human_engine_error(str(exc))) from exc
     try:
         apply_limits()
@@ -1061,8 +1893,12 @@ def force_start(body: dict) -> dict:
         gid = resumed.get("gid") or gid
         st = tell(gid, summary_keys())
         info_hash = (st.get("infoHash") or "").lower() or info_hash
-    if info_hash:
-        lib.setdefault("forced", {})[info_hash] = True
+    with lock:
+        key = remember_queue_identity(gid, info_hash)
+        if key:
+            user_paused_map().pop(key, None)
+        if info_hash:
+            lib.setdefault("forced", {})[info_hash] = True
         library_dirty = True
     if st.get("status") == "paused":
         try:
@@ -1087,21 +1923,46 @@ def force_start(body: dict) -> dict:
     return {"ok": True, "gid": gid}
 
 
+def download_gone(gid: str) -> bool:
+    try:
+        st = rpc("aria2.tellStatus", [gid, ["gid", "status"]])
+    except EngineError as exc:
+        message = str(exc).lower()
+        return "not found" in message or "cannot be found" in message
+    if not isinstance(st, dict):
+        return True
+    return (st.get("status") or "") == "removed"
+
+
 def remove_download(gid: str, delete_files: bool) -> None:
+    global library_dirty
     st = tell(gid, summary_keys() + ["files"])
     info_hash = (st.get("infoHash") or "").lower()
     paths = [item.get("path") for item in (st.get("files") or []) if item.get("path")]
     torrent_dir = st.get("dir") or ""
     errors = []
     removed = False
-    for method in ("aria2.forceRemove", "aria2.removeDownloadResult"):
+    for method in ("aria2.forceRemove", "aria2.remove", "aria2.removeDownloadResult"):
         try:
             rpc(method, [gid])
             removed = True
         except EngineError as exc:
             errors.append(str(exc))
-    if not removed:
+        if download_gone(gid):
+            removed = True
+            break
+    if download_gone(gid):
+        try:
+            rpc("aria2.removeDownloadResult", [gid])
+        except EngineError:
+            pass
+    elif not removed:
         raise ApiError(human_engine_error(errors[-1] if errors else "Не удалось удалить"))
+    else:
+        raise ApiError("Не удалось удалить")
+    if delete_files and info_hash:
+        downloaded_map().pop(info_hash, None)
+        library_dirty = True
     forget(gid, info_hash)
     save_library(force=True)
     if delete_files:
@@ -1125,10 +1986,11 @@ def remove_download(gid: str, delete_files: bool) -> None:
 
 
 def resume(body: dict) -> dict:
+    global library_dirty
     gid = need_gid(body)
     st = tell(gid, summary_keys())
+    info_hash = (st.get("infoHash") or "").lower()
     if st.get("status") == "error":
-        info_hash = (st.get("infoHash") or "").lower()
         bt = st.get("bittorrent") if isinstance(st.get("bittorrent"), dict) else {}
         info = bt.get("info") if isinstance(bt.get("info"), dict) else {}
         real_name = info.get("name") if isinstance(info.get("name"), str) else ""
@@ -1137,13 +1999,167 @@ def resume(body: dict) -> dict:
             magnet = make_magnet(info_hash, real_name, tracker_list(bt))
         if not magnet:
             raise ApiError("Не удалось повторить: нет ссылки на раздачу")
+        with lock:
+            key = remember_queue_identity(gid, info_hash)
+            order = queue_list()
+            was_queued = key in order
+            spot = order.index(key) if was_queued else 0
+            if key:
+                user_paused_map().pop(key, None)
+            library_dirty = True
         remove_download(gid, delete_files=False)
-        return add_magnet({"magnet": magnet})
+        result = add_magnet({"magnet": magnet})
+        if was_queued and key:
+            with lock:
+                order = queue_list()
+                if key not in order:
+                    order.insert(max(0, min(spot, len(order))), key)
+                    library_dirty = True
+        try:
+            reconcile_queue(iter_torrents())
+        except EngineError as exc:
+            log("очередь: " + str(exc))
+        save_library(force=True)
+        return result
+    with lock:
+        key = remember_queue_identity(gid, info_hash)
+        if key:
+            user_paused_map().pop(key, None)
+            library_dirty = True
+        in_queue = bool(key and key in queue_list())
+    if not in_queue:
+        try:
+            rpc("aria2.unpause", [gid])
+        except EngineError as exc:
+            raise ApiError(human_engine_error(str(exc))) from exc
+    else:
+        try:
+            reconcile_queue(iter_torrents())
+        except EngineError as exc:
+            log("очередь: " + str(exc))
+    save_library(force=True)
+    return {"ok": True, "gid": gid}
+
+
+def queue_update(body: dict) -> dict:
+    global library_dirty
+    gid = need_gid(body)
+    op = str(body.get("op") or "")
+    if op not in ("add", "remove", "up", "down", "top", "bottom"):
+        raise ApiError("Неизвестная команда")
+    st = tell(gid, ["infoHash", "status", "totalLength", "completedLength", "files", "seeder"])
+    if op == "add" and torrent_finished(st):
+        raise ApiError("Раздача уже скачана")
+    info_hash = (st.get("infoHash") or "").lower()
+    should_unpause = False
+    with lock:
+        key = remember_queue_identity(gid, info_hash)
+        if not key:
+            raise ApiError("Раздача ещё не готова")
+        order = queue_list()
+        already = False
+        if op == "add":
+            user_paused_map().pop(key, None)
+            if info_hash:
+                (lib.get("forced") or {}).pop(info_hash, None)
+            already = key in order
+            if not already:
+                order.append(key)
+            library_dirty = True
+        elif op == "remove":
+            if key not in order:
+                raise ApiError("Этой раздачи нет в очереди")
+            order.remove(key)
+            library_dirty = True
+            should_unpause = not user_paused_map().get(key) and st.get("status") == "paused"
+        else:
+            if key not in order:
+                raise ApiError("Этой раздачи нет в очереди")
+            order[:] = move_queue(order, key, op)
+            library_dirty = True
+        position = (order.index(key) + 1) if key in order else 0
+    if should_unpause:
+        try:
+            rpc("aria2.unpause", [gid])
+        except EngineError as exc:
+            log("очередь: " + str(exc))
     try:
-        rpc("aria2.unpause", [gid])
+        reconcile_queue(iter_torrents())
+    except EngineError as exc:
+        log("очередь: " + str(exc))
+    save_library(force=True)
+    log(f"очередь {op} #{position} {key[:16]}")
+    return {"ok": True, "position": position, "already": already}
+
+
+def apply_select_file(gid: str, indexes: list[int]) -> None:
+    chosen = sorted({int(index) for index in indexes if int(index) > 0})
+    if not chosen:
+        raise ApiError("Нужно оставить хотя бы один файл")
+    try:
+        rpc("aria2.changeOption", [gid, {"select-file": ",".join(str(index) for index in chosen)}])
     except EngineError as exc:
         raise ApiError(human_engine_error(str(exc))) from exc
-    return {"ok": True, "gid": gid}
+
+
+def drop_from_queue(gid: str, info_hash: str) -> None:
+    global library_dirty
+    with lock:
+        key = remember_queue_identity(gid, info_hash)
+        order = queue_list()
+        if key and key in order:
+            order.remove(key)
+            library_dirty = True
+
+
+def file_choice(body: dict) -> dict:
+    gid = need_gid(body)
+    op = str(body.get("op") or "")
+    if op not in ("skip", "take", "keep-done", "take-all"):
+        raise ApiError("Неизвестная команда")
+    st = tell(gid, summary_keys())
+    info_hash = (st.get("infoHash") or "").lower()
+    info = selection_info(st)
+    if info["files"] <= 0:
+        raise ApiError("Список файлов ещё не готов")
+    indexes = list(info["selected_indexes"])
+    if op == "take-all":
+        indexes = [
+            as_int(item.get("index"))
+            for item in (st.get("files") or [])
+            if isinstance(item, dict) and as_int(item.get("index")) > 0
+        ]
+    elif op == "keep-done":
+        indexes = list(info["complete_indexes"])
+        if not indexes:
+            raise ApiError("Нет уже скачанных файлов, которые можно оставить")
+        if len(indexes) == info["files"]:
+            raise ApiError("Все файлы уже скачаны")
+    else:
+        index = need_index(body)
+        known = {
+            as_int(item.get("index"))
+            for item in (st.get("files") or [])
+            if isinstance(item, dict)
+        }
+        if index not in known:
+            raise ApiError("Файл не найден в раздаче")
+        if op == "skip":
+            indexes = [item for item in indexes if item != index]
+            if not indexes:
+                raise ApiError("Нельзя пропустить все файлы")
+        elif index not in indexes:
+            indexes.append(index)
+    apply_select_file(gid, indexes)
+    if op == "keep-done":
+        drop_from_queue(gid, info_hash)
+    try:
+        reconcile_queue(iter_torrents())
+    except EngineError as exc:
+        log("очередь: " + str(exc))
+    save_library(force=True)
+    log(f"файлы {op} {gid}")
+    return {"ok": True}
 
 
 def allowed_file(path: str, torrent_dir: str, download_root: str) -> bool:
@@ -1290,6 +2306,15 @@ def save_settings(body: dict) -> dict:
         raise ApiError("Лимит должен быть числом") from exc
     if down < 0 or up < 0 or down > 10_000_000 or up > 10_000_000:
         raise ApiError("Некорректный лимит")
+    if "queueSlots" in body:
+        try:
+            slots = int(body.get("queueSlots") or 0)
+        except (TypeError, ValueError) as exc:
+            raise ApiError("Из очереди сразу — от 1 до 10") from exc
+        if isinstance(body.get("queueSlots"), bool) or slots < 1 or slots > 10:
+            raise ApiError("Из очереди сразу — от 1 до 10")
+    else:
+        slots = queue_slots()
     path = validate_download_path(raw_path, "Укажите папку для файлов")
     if raw_torrents:
         torrent_path = validate_download_path(raw_torrents, "Укажите папку для файлов .torrent")
@@ -1301,12 +2326,17 @@ def save_settings(body: dict) -> dict:
         lib["torrentPath"] = torrent_path
         lib["downLimitKB"] = down
         lib["upLimitKB"] = up
+        lib["queueSlots"] = slots
         library_dirty = True
     save_library(force=True)
     try:
         apply_limits()
     except EngineError as exc:
         raise ApiError("Папка сохранена, но движок не принял лимит: " + human_engine_error(str(exc))) from exc
+    try:
+        reconcile_queue(iter_torrents())
+    except EngineError as exc:
+        log("очередь: " + str(exc))
     log("настройки обновлены: файлы " + path + "; torrent " + torrent_path)
     return {"ok": True, "downloadPath": path, "torrentPath": torrent_path}
 
@@ -1375,9 +2405,18 @@ if ($result -eq 'OK') {{
     return {"ok": True, "path": choice}
 
 
-def apply_limits(at_least: int = 0) -> None:
+def concurrent_slots(at_least: int = 0) -> int:
+    """Сиды тоже считаются активными загрузками, поэтому лимит движка должен их вмещать.
+
+    Сколько качать из очереди, решает само приложение. Раздачи вне очереди
+    не должны вставать в ожидание только потому, что уже много сидов.
+    """
     forced = sum(1 for value in (lib.get("forced") or {}).values() if value)
-    slots = max(8 + forced, int(at_least or 0))
+    return max(256, 8 + forced, int(at_least or 0))
+
+
+def apply_limits(at_least: int = 0) -> None:
+    slots = concurrent_slots(at_least)
     rpc("aria2.changeGlobalOption", [{
         "dir": lib["downloadPath"],
         "max-overall-download-limit": str(int(lib["downLimitKB"]) * 1024),
@@ -1480,6 +2519,246 @@ def free_port(start: int) -> int:
     raise RuntimeError("нет свободного порта")
 
 
+def torrent_piece_length(info_hash: str) -> int:
+    raw = torrent_bytes(info_hash)
+    if not raw:
+        return 0
+    try:
+        items, _end = _bdec(raw, 0)
+    except Exception:
+        return 0
+    if not isinstance(items, list):
+        return 0
+    info = None
+    for key, value, _start, _stop in items:
+        if key == b"info" and isinstance(value, list):
+            info = value
+            break
+    if not info:
+        return 0
+    for key, value, _start, _stop in info:
+        if key == b"piece length":
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return 0
+    return 0
+
+
+def files_complete(info_hash: str) -> bool:
+    layout = torrent_layout(info_hash)
+    if not layout:
+        return False
+    _name, total, _entries = layout
+    if total <= 0:
+        return False
+    return disk_done_for_layout(info_hash, layout) >= total
+
+
+def control_path_for(info_hash: str) -> str:
+    layout = torrent_layout(info_hash)
+    root = lib.get("downloadPath") or ""
+    if not layout or not root:
+        return ""
+    return os.path.join(root, layout[0] + ".aria2")
+
+
+def write_complete_control(path: str, info_hash: str, piece: int, total: int, upload: int = 0) -> None:
+    pieces = (total + piece - 1) // piece
+    bit_len = (pieces + 7) // 8
+    bits = bytearray(bit_len)
+    for index in range(pieces):
+        bits[index // 8] |= 0x80 >> (index % 8)
+    blob = bytearray()
+    blob += (1).to_bytes(2, "big")
+    blob += (1).to_bytes(4, "big")
+    blob += (20).to_bytes(4, "big")
+    blob += bytes.fromhex(info_hash)
+    blob += int(piece).to_bytes(4, "big")
+    blob += int(total).to_bytes(8, "big")
+    blob += max(0, int(upload)).to_bytes(8, "big")
+    blob += int(bit_len).to_bytes(4, "big")
+    blob += bits
+    blob += (0).to_bytes(4, "big")
+    tmp = path + ".tmp"
+    Path(tmp).write_bytes(blob)
+    os.replace(tmp, path)
+
+
+def ensure_complete_control(info_hash: str) -> None:
+    path = control_path_for(info_hash)
+    layout = torrent_layout(info_hash)
+    if not path or not layout or not files_complete(info_hash):
+        return
+    existing = read_control(path) if os.path.isfile(path) else None
+    if existing and existing.get("hash") == info_hash and existing["done"] >= existing["total"]:
+        return
+    piece = int(existing["piece"]) if existing and existing.get("piece") else torrent_piece_length(info_hash)
+    total = int(layout[1])
+    if piece <= 0 or total <= 0:
+        return
+    upload = int(existing["upload"]) if existing else 0
+    write_complete_control(path, info_hash, piece, total, upload)
+    _control_cache["stamp"] = 0.0
+
+
+def session_info_hash(path_line: str) -> str:
+    path = path_line.strip().replace("/", os.sep)
+    if not path or not os.path.isfile(path):
+        return ""
+    try:
+        return torrent_infohash(Path(path).read_bytes())
+    except OSError:
+        return ""
+
+
+def patch_session_integrity(session: Path) -> None:
+    try:
+        text = session.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    newline = "\r\n" if "\r\n" in text else "\n"
+    lines = text.splitlines()
+    out = []
+    block_path = None
+    block_lines = []
+
+    def flush() -> None:
+        nonlocal block_path, block_lines
+        if block_path is None:
+            return
+        info_hash = session_info_hash(block_path)
+        flag = "false" if info_hash and is_downloaded(info_hash) else "true"
+        replaced = False
+        out.append(block_path)
+        for line in block_lines:
+            if line.strip().startswith("check-integrity="):
+                out.append(" check-integrity=" + flag)
+                replaced = True
+            else:
+                out.append(line)
+        if not replaced:
+            out.append(" check-integrity=" + flag)
+        block_path = None
+        block_lines = []
+
+    for line in lines:
+        if line.startswith(" ") or line.startswith("\t"):
+            if block_path is None:
+                out.append(line)
+            else:
+                block_lines.append(line)
+            continue
+        flush()
+        if line.strip():
+            block_path = line
+            block_lines = []
+        else:
+            out.append(line)
+    flush()
+    body = newline.join(out)
+    if text.endswith(("\n", "\r")):
+        body += newline
+    session.write_text(body, encoding="utf-8")
+
+
+def hashes_in_session(session: Path) -> list[str]:
+    found = []
+    seen = set()
+    try:
+        lines = session.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return found
+    for line in lines:
+        if line.startswith(" ") or line.startswith("\t") or not line.strip():
+            continue
+        info_hash = session_info_hash(line)
+        if info_hash and info_hash not in seen:
+            seen.add(info_hash)
+            found.append(info_hash)
+    return found
+
+
+def prepare_finished_downloads() -> None:
+    """Запоминает уже лежащие на диске раздачи и запрещает движку проверять их заново."""
+    global library_dirty
+    session = DATA / "session.txt"
+    hashes = hashes_in_session(session) if session.exists() else []
+    seen = set(hashes)
+    for info_hash in control_index():
+        if info_hash not in seen:
+            seen.add(info_hash)
+            hashes.append(info_hash)
+    changed = False
+    for info_hash in hashes:
+        if not torrent_layout(info_hash):
+            continue
+        complete = files_complete(info_hash)
+        ctrl = control_index().get(info_hash)
+        trusted = complete and (ctrl is None or int(ctrl["done"]) >= int(ctrl["total"]))
+        bucket = downloaded_map()
+        if trusted and info_hash not in bucket:
+            bucket[info_hash] = time.time()
+            changed = True
+        elif info_hash in bucket and not complete:
+            bucket.pop(info_hash, None)
+            changed = True
+    if changed:
+        library_dirty = True
+        save_library(force=True)
+    kept = 0
+    for info_hash in list(downloaded_map()):
+        try:
+            ensure_complete_control(info_hash)
+            kept += 1
+        except OSError as exc:
+            log("контрольный файл: " + str(exc))
+    if session.exists() and session.stat().st_size > 0:
+        patch_session_integrity(session)
+    _control_cache["stamp"] = 0.0
+    log(f"закачано, без проверки: {kept}")
+
+
+def download_options(info_hash: str = "") -> dict:
+    info_hash = (info_hash or "").lower()
+    if info_hash and is_downloaded(info_hash):
+        try:
+            ensure_complete_control(info_hash)
+        except OSError as exc:
+            log("контрольный файл: " + str(exc))
+        check = "false"
+    else:
+        check = "true"
+    return {"dir": lib["downloadPath"], "check-integrity": check}
+
+
+def remember_if_finished(st: dict) -> None:
+    global library_dirty
+    info_hash = (st.get("infoHash") or "").lower()
+    gid = str(st.get("gid") or "")
+    if not info_hash or is_downloaded(info_hash):
+        return
+    if is_true(st.get("verifyIntegrityPending")):
+        return
+    status = st.get("status") or ""
+    if status == "error":
+        return
+    total = as_int(st.get("totalLength"))
+    done = as_int(st.get("completedLength"))
+    finished = status == "complete" or (total > 0 and done >= total and status in ("active", "waiting", "paused"))
+    if not finished or not files_complete(info_hash):
+        return
+    downloaded_map()[info_hash] = time.time()
+    library_dirty = True
+    log("закачан " + (stored_name(gid, info_hash) or info_hash[:12]))
+    if not gid:
+        return
+    try:
+        rpc("aria2.changeOption", [gid, {"check-integrity": "false"}])
+    except EngineError as exc:
+        log("check-integrity: " + str(exc))
+
+
 def start_aria2(use_session: bool) -> None:
     global aria_proc, RPC_PORT, SECRET
     exe = ensure_aria2()
@@ -1502,7 +2781,6 @@ def start_aria2(use_session: bool) -> None:
         "--seed-ratio=0.0",
         "--file-allocation=none",
         "--force-save=true",
-        "--check-integrity=true",
         "--listen-port=16881-16891",
         "--dht-listen-port=16881",
         "--bt-max-peers=80",
@@ -1520,13 +2798,14 @@ def start_aria2(use_session: bool) -> None:
         f"--stop-with-process={os.getpid()}",
     ]
     if use_session and session.exists() and session.stat().st_size > 0:
+        prepare_finished_downloads()
         args.append(f"--input-file={session}")
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     aria_proc = subprocess.Popen(args, cwd=str(ROOT), creationflags=flags)
 
 
 def wait_engine() -> str:
-    deadline = time.time() + 20
+    deadline = time.time() + 40
     last = ""
     while time.time() < deadline:
         if aria_proc is not None and aria_proc.poll() is not None:
@@ -1883,6 +3162,8 @@ class Handler(BaseHTTPRequestHandler):
             "/api/pause": pause,
             "/api/resume": resume,
             "/api/force": force_start,
+            "/api/queue": queue_update,
+            "/api/files": file_choice,
             "/api/remove": lambda data: (remove_download(need_gid(data), bool(data.get("deleteFiles"))), {"ok": True})[1],
             "/api/open": open_file,
             "/api/reveal": reveal,
@@ -1987,7 +3268,11 @@ def register_torrent_association() -> None:
         exe = Path(__file__).resolve().parent / "win" / "mTorrent.exe"
         pyw = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "pyw.exe")
         if not os.path.isfile(pyw):
-            pyw = "pyw.exe"
+            local_pyw = os.path.join(
+                os.environ.get("LOCALAPPDATA", ""),
+                "Programs", "Python", "Launcher", "pyw.exe",
+            )
+            pyw = local_pyw if os.path.isfile(local_pyw) else "pyw.exe"
         if exe.is_file():
             command = f'"{exe}" "%1"'
             icon = str(exe)
@@ -2044,6 +3329,10 @@ def main() -> int:
         apply_limits()
     except Exception as exc:
         log(f"лимиты: {exc}")
+    try:
+        reconcile_queue(iter_torrents())
+    except Exception as exc:
+        log(f"очередь: {exc}")
     install_ctrl_handler()
     try:
         port = free_port(preferred_port())

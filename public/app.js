@@ -1,4 +1,4 @@
-const KINDS = new Set(["down", "seed", "seed-idle", "queue", "error", "paused", "meta", "check", "stalled"]);
+const KINDS = new Set(["down", "seed", "seed-idle", "queue", "error", "paused", "meta", "check", "stalled", "partial"]);
 
 let state = {
   torrents: [],
@@ -20,6 +20,7 @@ let partialResolver = null;
 let dragDepth = 0;
 let sort = { key: "added", dir: -1 };
 let toastTimer = 0;
+let shownFilesGid = null;
 
 try {
   const saved = JSON.parse(localStorage.getItem("mt-sort") || "null");
@@ -119,6 +120,47 @@ function setHtml(el, html) {
   el.innerHTML = html;
 }
 
+function setText(node, value) {
+  if (!node) return;
+  const text = value == null ? "" : String(value);
+  if (node.textContent !== text) node.textContent = text;
+}
+
+function setTitle(node, value) {
+  if (!node) return;
+  const text = value == null ? "" : String(value);
+  if (node.title !== text) node.title = text;
+}
+
+function syncRows(tbody, items, keyOf, createRow, paintRow) {
+  tbody._html = "";
+  const wanted = new Set(items.map(keyOf));
+  const byKey = new Map();
+  for (const row of [...tbody.children]) {
+    const key = row.dataset.key || "";
+    if (!key || !wanted.has(key) || byKey.has(key)) row.remove();
+    else byKey.set(key, row);
+  }
+  let cursor = tbody.firstElementChild;
+  items.forEach((item, index) => {
+    const key = keyOf(item, index);
+    let row = byKey.get(key);
+    if (!row) {
+      row = createRow();
+      row.dataset.key = key;
+      byKey.set(key, row);
+    }
+    paintRow(row, item, index);
+    if (row !== cursor) tbody.insertBefore(row, cursor);
+    else cursor = cursor.nextElementSibling;
+  });
+  while (cursor) {
+    const next = cursor.nextElementSibling;
+    cursor.remove();
+    cursor = next;
+  }
+}
+
 function toast(message) {
   let el = document.getElementById("toast");
   if (!el) {
@@ -196,41 +238,103 @@ function visibleTorrents() {
   });
 }
 
-function statusHtml(torrent) {
+function paintMeter(box, kind, progress, label) {
+  const name = "status " + kind;
+  if (box.className !== name) box.className = name;
+  const width = progress + "%";
+  if (box.style.getPropertyValue("--p") !== width) box.style.setProperty("--p", width);
+  setTitle(box, label);
+  setText(box.querySelector("span"), label);
+}
+
+function paintBar(cell, progress) {
+  let bar = cell.firstElementChild;
+  if (!bar || !bar.classList.contains("bar")) {
+    cell.innerHTML = `<div class="bar"><span></span></div>`;
+    bar = cell.firstElementChild;
+  }
+  const width = progress.toFixed(1) + "%";
+  if (bar.style.getPropertyValue("--p") !== width) bar.style.setProperty("--p", width);
+  setText(bar.querySelector("span"), progress.toFixed(1) + " %");
+}
+
+function createTorrentRow() {
+  const row = document.createElement("tr");
+  row.innerHTML = `<td class="num"></td><td class="name"></td><td class="right"></td><td class="status-cell"><div class="status"><span></span></div></td><td class="right"></td><td class="right"></td><td class="right"></td><td class="right"></td>`;
+  return row;
+}
+
+function paintTorrentRow(row, torrent, index) {
+  if (row.dataset.gid !== torrent.gid) row.dataset.gid = torrent.gid;
+  const queuePos = Number(torrent.queue) || 0;
+  const classes = [];
+  if (torrent.gid === selectedGid) classes.push("selected");
+  if (queuePos) classes.push(torrent.queueRun ? "queue-run" : "queue-wait");
+  const rowClass = classes.join(" ");
+  if (row.className !== rowClass) row.className = rowClass;
+  const cells = row.cells;
+  setText(cells[0], String(index + 1));
+  if (queuePos) {
+    const badge = torrent.queueRun ? "qbadge run" : "qbadge";
+    setHtml(cells[1], `<span class="${badge}" title="Место в очереди">${queuePos}</span>${esc(torrent.name)}`);
+  } else {
+    setHtml(cells[1], esc(torrent.name));
+  }
+  setTitle(cells[1], torrent.name);
+  setText(cells[2], formatSize(torrent.total));
   const kind = KINDS.has(torrent.kind) ? torrent.kind : "paused";
   const progress = Math.max(0, Math.min(100, Number(torrent.progress) || 0));
-  return `<div class="status ${kind}" style="--p:${progress}%" title="${esc(torrent.label)}"><span>${esc(torrent.label)}</span></div>`;
-}
-
-function torrentRow(torrent, number) {
-  const selected = torrent.gid === selectedGid ? " selected" : "";
+  const box = cells[3].querySelector(".status");
+  if (box) paintMeter(box, kind, progress, torrent.label || "");
   const speedTitle = `Загрузка ${formatSpeed(torrent.downSpeed, true)}, отдача ${formatSpeed(torrent.upSpeed, true)}`;
-  const timeTitle = showingEta(torrent) ? "Сколько осталось" : "Рейтинг отдачи";
-  return `<tr data-gid="${esc(torrent.gid)}" class="${selected.trim()}">
-    <td class="num">${number}</td>
-    <td class="name" title="${esc(torrent.name)}">${esc(torrent.name)}</td>
-    <td class="right">${formatSize(torrent.total)}</td>
-    <td class="status-cell">${statusHtml(torrent)}</td>
-    <td class="right" title="${esc(speedTitle)}">${esc(speedCell(torrent))}</td>
-    <td class="right" title="${esc(timeTitle)}">${esc(timeCell(torrent))}</td>
-    <td class="right">${torrent.seeds || 0} / ${torrent.peers || 0}</td>
-    <td class="right" title="${esc(formatFull(torrent.added))}">${esc(formatAgo(torrent.added))}</td>
-  </tr>`;
+  setText(cells[4], speedCell(torrent));
+  setTitle(cells[4], speedTitle);
+  setText(cells[5], timeCell(torrent));
+  setTitle(cells[5], showingEta(torrent) ? "Сколько осталось" : "Рейтинг отдачи");
+  setText(cells[6], `${torrent.seeds || 0} / ${torrent.peers || 0}`);
+  setText(cells[7], formatAgo(torrent.added));
+  setTitle(cells[7], formatFull(torrent.added));
 }
 
-function fileRow(file) {
+function createFileRow() {
+  const row = document.createElement("tr");
+  row.innerHTML = `<td class="name"></td><td class="right"></td><td class="right"></td><td><div class="bar"><span></span></div></td><td class="right"></td><td></td>`;
+  return row;
+}
+
+function paintFileRow(row, file) {
+  const index = String(file.index);
+  if (row.dataset.index !== index) row.dataset.index = index;
   const classes = [];
   if (file.index === selectedFile) classes.push("selected");
   if (!file.selected) classes.push("skipped");
+  const name = classes.join(" ");
+  if (row.className !== name) row.className = name;
+  const cells = row.cells;
+  setText(cells[0], file.path);
+  setTitle(cells[0], file.path + "\nДвойной щелчок — открыть");
+  setText(cells[1], formatSize(file.length));
+  setText(cells[2], formatSize(file.completed));
   const progress = Math.max(0, Math.min(100, Number(file.progress) || 0));
-  return `<tr data-index="${file.index}" class="${classes.join(" ")}">
-    <td class="name" title="${esc(file.path)}&#10;Двойной щелчок — открыть">${esc(file.path)}</td>
-    <td class="right">${formatSize(file.length)}</td>
-    <td class="right">${formatSize(file.completed)}</td>
-    <td><div class="bar" style="--p:${progress}%"><span>${progress.toFixed(1)} %</span></div></td>
-    <td class="right">${file.parts || ""}</td>
-    <td>${esc(file.priority || "норма.")}</td>
-  </tr>`;
+  paintBar(cells[3], progress);
+  setText(cells[4], file.parts || "");
+  setText(cells[5], file.priority || "норма.");
+}
+
+function createPeerRow() {
+  const row = document.createElement("tr");
+  row.innerHTML = `<td></td><td></td><td class="right"></td><td class="right"></td><td></td>`;
+  return row;
+}
+
+function paintPeerRow(row, peer) {
+  const cells = row.cells;
+  setText(cells[0], `${peer.ip}:${peer.port}`);
+  setText(cells[1], peer.client || "—");
+  setTitle(cells[1], peer.client || "");
+  setText(cells[2], peer.down ? formatSpeed(peer.down) : "");
+  setText(cells[3], peer.up ? formatSpeed(peer.up) : "");
+  setText(cells[4], peer.seeder ? "да" : "");
 }
 
 function infoHtml(torrent) {
@@ -239,6 +343,11 @@ function infoHtml(torrent) {
     ["Имя", torrent.name],
     ["Хеш", torrent.infoHash || "ещё нет"],
     ["Состояние", torrent.label],
+  ];
+  if (Number(torrent.queue) > 0) {
+    rows.push(["Очередь", torrent.queueRun ? `№ ${torrent.queue}, сейчас качается` : `№ ${torrent.queue}, ждёт`]);
+  }
+  rows.push(
     ["Размер", formatSize(torrent.total)],
     ["Скачано", formatSize(torrent.done)],
     ["Отдано", formatSize(torrent.uploaded)],
@@ -252,13 +361,18 @@ function infoHtml(torrent) {
     ["Добавлено", torrent.added ? formatFull(torrent.added) : "—"],
     ["Создан", torrent.created ? formatFull(torrent.created) : "—"],
     ["Комментарий", torrent.comment || "—"],
-  ];
+  );
   return `<dl class="info">${rows.map(([key, value]) => `<dt>${esc(key)}</dt><dd>${esc(value)}</dd>`).join("")}</dl>`;
 }
 
 function renderFiles() {
   const body = document.getElementById("file-body");
+  const pane = document.getElementById("tab-files");
   const files = focusFiles();
+  if (shownFilesGid !== selectedGid) {
+    shownFilesGid = selectedGid;
+    if (pane) pane.scrollTop = 0;
+  }
   if (!selectedGid) {
     setHtml(body, `<tr class="empty-row"><td colspan="6">Выберите раздачу сверху</td></tr>`);
     return;
@@ -274,7 +388,7 @@ function renderFiles() {
     return;
   }
   if (selectedFile != null && !files.some((file) => file.index === selectedFile)) selectedFile = null;
-  setHtml(body, files.map(fileRow).join(""));
+  syncRows(body, files, (file) => String(file.index), createFileRow, paintFileRow);
 }
 
 function renderPeers() {
@@ -290,13 +404,7 @@ function renderPeers() {
     setHtml(body, `<tr class="empty-row"><td colspan="5">Нет подключённых пиров</td></tr>`);
     return;
   }
-  setHtml(body, peers.map((peer) => `<tr>
-    <td>${esc(peer.ip)}:${esc(peer.port)}</td>
-    <td title="${esc(peer.client)}">${esc(peer.client || "—")}</td>
-    <td class="right">${peer.down ? formatSpeed(peer.down) : ""}</td>
-    <td class="right">${peer.up ? formatSpeed(peer.up) : ""}</td>
-    <td>${peer.seeder ? "да" : ""}</td>
-  </tr>`).join(""));
+  syncRows(body, peers, (peer, index) => `${peer.ip}:${peer.port}:${index}`, createPeerRow, paintPeerRow);
 }
 
 function renderTrackers(torrent) {
@@ -326,22 +434,53 @@ function updateButtons() {
   document.getElementById("btn-link").disabled = !hasTorrent;
 }
 
-function render() {
-  const torrentsPane = document.getElementById("torrents");
-  const tabbody = document.querySelector(".tabbody");
-  const scrollTop = torrentsPane.scrollTop;
-  const filesScroll = tabbody.scrollTop;
+function queueMeta(running, waiting) {
+  if (running && waiting) return `${running} качается · ${waiting} ждут`;
+  if (running) return running === 1 ? "качается" : `${running} качаются`;
+  return waiting === 1 ? "ждёт" : `${waiting} ждут`;
+}
+
+function renderQueue() {
+  const bar = document.getElementById("queuebar");
+  const list = (state.torrents || [])
+    .filter((item) => Number(item.queue) > 0)
+    .sort((a, b) => Number(a.queue) - Number(b.queue));
+  if (!list.length) {
+    bar.classList.add("hidden");
+    setHtml(document.getElementById("queuebar-list"), "");
+    setText(document.getElementById("queuebar-meta"), "");
+    return;
+  }
+  bar.classList.remove("hidden");
+  const running = list.filter((item) => item.queueRun).length;
+  setText(document.getElementById("queuebar-meta"), queueMeta(running, list.length - running));
+  const html = list.map((item) => {
+    const cls = ["qitem"];
+    if (item.queueRun) cls.push("run");
+    else if (item.kind === "paused") cls.push("paused");
+    if (item.gid === selectedGid) cls.push("current");
+    return `<button type="button" class="${cls.join(" ")}" data-gid="${esc(item.gid)}" title="${esc(item.name)}"><span class="qpos">${item.queue}</span><span class="qname">${esc(item.name)}</span></button>`;
+  }).join("");
+  setHtml(document.getElementById("queuebar-list"), html);
+}
+
+function renderTorrents() {
+  const body = document.getElementById("torrent-body");
   const list = visibleTorrents();
   const all = state.torrents || [];
-  let html;
   if (!list.length) {
     let message = "Загрузка…";
     if (loaded) message = all.length ? "Ничего не найдено" : "Нет раздач. Добавьте торрент-файл или magnet-ссылку.";
-    html = `<tr class="empty-row"><td colspan="8">${esc(message)}</td></tr>`;
-  } else {
-    html = list.map((torrent, index) => torrentRow(torrent, index + 1)).join("");
+    setHtml(body, `<tr class="empty-row"><td colspan="8">${esc(message)}</td></tr>`);
+    return;
   }
-  setHtml(document.getElementById("torrent-body"), html);
+  syncRows(body, list, (torrent) => torrent.gid, createTorrentRow, paintTorrentRow);
+}
+
+function render() {
+  const all = state.torrents || [];
+  renderQueue();
+  renderTorrents();
   renderFiles();
   const torrent = selectedTorrent();
   setHtml(document.getElementById("info-body"), infoHtml(torrent));
@@ -360,18 +499,17 @@ function render() {
     pane.classList.toggle("hidden", pane.id !== "tab-" + tab);
   });
   const files = focusFiles();
-  document.querySelector('[data-tab="files"]').textContent = files ? `Файлы (${files.length})` : "Файлы";
+  setText(document.querySelector('[data-tab="files"]'), files ? `Файлы (${files.length})` : "Файлы");
   const peersKnown = state.focus && state.focus.gid === selectedGid && Array.isArray(state.focus.peers);
-  document.querySelector('[data-tab="peers"]').textContent = peersKnown ? `Пиры (${state.focus.peers.length})` : "Пиры";
+  setText(document.querySelector('[data-tab="peers"]'), peersKnown ? `Пиры (${state.focus.peers.length})` : "Пиры");
   updateButtons();
   const global = state.global || {};
-  document.getElementById("st-speed").textContent = `↓ ${formatSpeed(global.down, true)}    ↑ ${formatSpeed(global.up, true)}`;
+  setText(document.getElementById("st-speed"), `↓ ${formatSpeed(global.down, true)}    ↑ ${formatSpeed(global.up, true)}`);
   const pathEl = document.getElementById("st-path");
-  pathEl.textContent = state.downloadPath || "";
-  pathEl.title = state.downloadPath ? "Открыть папку загрузок\n" + state.downloadPath : "";
-  document.getElementById("st-count").textContent = `Раздач: ${all.length}`;
-  torrentsPane.scrollTop = scrollTop;
-  tabbody.scrollTop = filesScroll;
+  setText(pathEl, state.downloadPath || "");
+  setTitle(pathEl, state.downloadPath ? "Открыть папку загрузок\n" + state.downloadPath : "");
+  const queued = all.filter((item) => Number(item.queue) > 0).length;
+  setText(document.getElementById("st-count"), queued ? `Раздач: ${all.length} · в очереди: ${queued}` : `Раздач: ${all.length}`);
 }
 
 function reconcileSelection() {
@@ -390,6 +528,7 @@ function reconcileSelection() {
 let autoGid = "";
 
 function applyState(data) {
+  const previousGid = selectedGid;
   state = data;
   loaded = true;
   if (data.focusRequest && data.focusRequest !== autoGid && (data.torrents || []).some((item) => item.gid === data.focusRequest)) {
@@ -404,8 +543,9 @@ function applyState(data) {
     localStorage.setItem("mt-gid", selectedGid);
   }
   reconcileSelection();
+  const reveal = selectedGid && selectedGid !== previousGid;
   render();
-  if (autoGid && selectedGid === autoGid) {
+  if (reveal) {
     document.querySelector("#torrent-body tr.selected")?.scrollIntoView({ block: "nearest" });
   }
   if (selectedGid && (!data.focus || data.focus.gid !== selectedGid)) {
@@ -450,9 +590,10 @@ function closeMenu() {
 
 function showMenu(x, y, items) {
   const menu = document.getElementById("menu");
-  menu.innerHTML = items.map((item) => item === "-"
-    ? "<hr>"
-    : `<button type="button" data-act="${item.id}">${item.label}</button>`).join("");
+  menu.innerHTML = items.map((item) => {
+    if (item === "-") return "<hr>";
+    return `<button type="button" data-act="${item.id}"${item.disabled ? " disabled" : ""}>${esc(item.label)}</button>`;
+  }).join("");
   menu.classList.remove("hidden");
   const width = menu.offsetWidth;
   const height = menu.offsetHeight;
@@ -460,10 +601,10 @@ function showMenu(x, y, items) {
   menu.style.top = Math.max(4, Math.min(y, window.innerHeight - height - 4)) + "px";
   menu.onclick = (event) => {
     const button = event.target.closest("button");
-    if (!button) return;
+    if (!button || button.disabled) return;
     const item = items.find((entry) => entry && entry.id === button.dataset.act);
     closeMenu();
-    if (item) item.run();
+    if (item && !item.disabled) item.run();
   };
 }
 
@@ -511,6 +652,89 @@ async function forceSelected() {
     return;
   }
   poll();
+}
+
+function isFinished(torrent) {
+  if (!torrent) return false;
+  if (torrent.kind === "seed" || torrent.kind === "seed-idle" || torrent.kind === "partial") return true;
+  return Number(torrent.progress) >= 100;
+}
+
+async function fileChoice(op, index) {
+  if (!selectedGid) return;
+  const body = { gid: selectedGid, op };
+  if (index != null) body.index = index;
+  const res = await api("/api/files", body);
+  if (!res.ok) {
+    toast(res.error || "Не удалось изменить файлы");
+    return;
+  }
+  if (op === "keep-done") toast("Скачано нужное");
+  else if (op === "take-all") toast("Снова качаются все файлы");
+  poll();
+}
+
+function queueCount() {
+  return (state.torrents || []).filter((item) => Number(item.queue) > 0).length;
+}
+
+async function queueSelected(op) {
+  const torrent = selectedTorrent();
+  if (!torrent) return;
+  if (op === "add" && isFinished(torrent)) {
+    toast("Раздача уже скачана");
+    return;
+  }
+  if (op !== "add" && op !== "remove" && !Number(torrent.queue)) return;
+  if ((op === "up" || op === "top") && Number(torrent.queue) <= 1) return;
+  if ((op === "down" || op === "bottom") && Number(torrent.queue) >= queueCount()) return;
+  const res = await api("/api/queue", { gid: torrent.gid, op });
+  if (!res.ok) {
+    toast(res.error || "Не удалось изменить очередь");
+    return;
+  }
+  if (op === "add") toast(res.already ? `Уже в очереди · ${res.position}` : `В очереди · ${res.position}`);
+  else if (op === "remove") toast("Убрано из очереди");
+  poll();
+}
+
+function torrentMenuItems() {
+  const torrent = selectedTorrent();
+  const items = [
+    { id: "force", label: "Запустить принудительно", run: forceSelected },
+    { id: "pause", label: "Пауза", run: pauseSelected },
+    { id: "resume", label: "Продолжить", run: resumeSelected },
+  ];
+  if (torrent && torrent.kind !== "partial" && Number(torrent.progress) < 100) {
+    items.push({ id: "keep-done", label: "Остальное не качать", run: () => fileChoice("keep-done") });
+  }
+  if (torrent && Number(torrent.skipped) > 0) {
+    items.push({ id: "take-all", label: "Качать все файлы", run: () => fileChoice("take-all") });
+  }
+  if (torrent && !isFinished(torrent)) {
+    items.push("-");
+    const queued = Number(torrent.queue) > 0;
+    if (!queued) {
+      items.push({ id: "q-add", label: "Добавить в очередь", run: () => queueSelected("add") });
+    } else {
+      const atStart = Number(torrent.queue) <= 1;
+      const atEnd = Number(torrent.queue) >= queueCount();
+      items.push({ id: "q-remove", label: "Убрать из очереди", run: () => queueSelected("remove") });
+      items.push({ id: "q-up", label: "Выше в очереди", disabled: atStart, run: () => queueSelected("up") });
+      items.push({ id: "q-down", label: "Ниже в очереди", disabled: atEnd, run: () => queueSelected("down") });
+      items.push({ id: "q-top", label: "В начало очереди", disabled: atStart, run: () => queueSelected("top") });
+      items.push({ id: "q-end", label: "В конец очереди", disabled: atEnd, run: () => queueSelected("bottom") });
+    }
+  }
+  items.push(
+    "-",
+    { id: "folder", label: "Открыть папку", run: showFolder },
+    { id: "link", label: "Копировать ссылку", run: copyLink },
+    "-",
+    { id: "remove", label: "Удалить из списка", run: () => askRemove(false) },
+    { id: "remove-files", label: "Удалить вместе с файлами", run: () => askRemove(true) },
+  );
+  return items;
 }
 
 async function resumeSelected() {
@@ -619,6 +843,7 @@ function openSettings() {
   document.getElementById("set-path").value = state.downloadPath || "";
   document.getElementById("set-down").value = state.limits ? state.limits.down : 0;
   document.getElementById("set-up").value = state.limits ? state.limits.up : 0;
+  document.getElementById("set-queue").value = state.queueSlots || 1;
   document.getElementById("set-engine").textContent = state.engine
     ? `Загрузки выполняет aria2 ${state.engine}. Рекламы и поиска по каталогам здесь нет.`
     : "Рекламы и поиска по каталогам здесь нет.";
@@ -707,16 +932,30 @@ function init() {
     selectedFile = null;
     localStorage.setItem("mt-gid", selectedGid);
     render();
-    showMenu(event.clientX, event.clientY, [
-      { id: "force", label: "Запустить принудительно", run: forceSelected },
-      { id: "pause", label: "Пауза", run: pauseSelected },
-      { id: "resume", label: "Продолжить", run: resumeSelected },
-      { id: "folder", label: "Открыть папку", run: showFolder },
-      { id: "link", label: "Копировать ссылку", run: copyLink },
-      "-",
-      { id: "remove", label: "Удалить из списка", run: () => askRemove(false) },
-      { id: "remove-files", label: "Удалить вместе с файлами", run: () => askRemove(true) },
-    ]);
+    showMenu(event.clientX, event.clientY, torrentMenuItems());
+  });
+
+  document.getElementById("queuebar-list").addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-gid]");
+    if (!button) return;
+    if (selectedGid !== button.dataset.gid) {
+      selectedGid = button.dataset.gid;
+      selectedFile = null;
+      localStorage.setItem("mt-gid", selectedGid);
+    }
+    render();
+    document.querySelector("#torrent-body tr.selected")?.scrollIntoView({ block: "nearest" });
+    poll();
+  });
+  document.getElementById("queuebar-list").addEventListener("contextmenu", (event) => {
+    const button = event.target.closest("button[data-gid]");
+    if (!button) return;
+    event.preventDefault();
+    selectedGid = button.dataset.gid;
+    selectedFile = null;
+    localStorage.setItem("mt-gid", selectedGid);
+    render();
+    showMenu(event.clientX, event.clientY, torrentMenuItems());
   });
 
   function selectFileRow(index) {
@@ -743,10 +982,18 @@ function init() {
     if (!row) return;
     event.preventDefault();
     selectFileRow(Number(row.dataset.index));
-    showMenu(event.clientX, event.clientY, [
+    const files = focusFiles() || [];
+    const file = files.find((item) => item.index === selectedFile);
+    const items = [
       { id: "open", label: "Открыть", run: openSelectedFile },
       { id: "reveal", label: "Показать в папке", run: showFolder },
-    ]);
+    ];
+    if (file) {
+      items.push("-");
+      if (file.selected) items.push({ id: "skip", label: "Не скачивать", run: () => fileChoice("skip", file.index) });
+      else items.push({ id: "take", label: "Скачивать этот файл", run: () => fileChoice("take", file.index) });
+    }
+    showMenu(event.clientX, event.clientY, items);
   });
 
   document.getElementById("form-delete").addEventListener("submit", async (event) => {
@@ -779,6 +1026,7 @@ function init() {
       downloadPath: document.getElementById("set-path").value.trim(),
       downLimitKB: Number(document.getElementById("set-down").value || 0),
       upLimitKB: Number(document.getElementById("set-up").value || 0),
+      queueSlots: Number(document.getElementById("set-queue").value || 1),
     });
     if (!res.ok) {
       toast(res.error || "Не удалось сохранить");
@@ -833,6 +1081,11 @@ function init() {
       return;
     }
     if (event.target.matches("input, textarea") || modalOpen()) return;
+    if (event.ctrlKey && event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+      event.preventDefault();
+      queueSelected(event.key === "ArrowUp" ? "up" : "down");
+      return;
+    }
     if (event.key === "Delete") {
       event.preventDefault();
       askRemove(false);

@@ -131,11 +131,12 @@ static class Program
         if (existing > 0)
             return existing;
 
-        var pyw = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "pyw.exe");
+        var app = Path.Combine(root, "app.py");
+        var python = FindPython();
         var psi = new ProcessStartInfo
         {
-            FileName = pyw,
-            Arguments = "-3 \"" + Path.Combine(root, "app.py") + "\"",
+            FileName = python.FileName,
+            Arguments = python.Launcher ? "-3 \"" + app + "\"" : "\"" + app + "\"",
             WorkingDirectory = root,
             UseShellExecute = false,
             CreateNoWindow = true,
@@ -152,6 +153,84 @@ static class Program
                 return port;
         }
         throw new InvalidOperationException("Не удалось запустить mTorrent.");
+    }
+
+    readonly struct PythonStart
+    {
+        public PythonStart(string fileName, bool launcher)
+        {
+            FileName = fileName;
+            Launcher = launcher;
+        }
+
+        public string FileName { get; }
+        public bool Launcher { get; }
+    }
+
+    static PythonStart FindPython()
+    {
+        var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        var candidates = new (string path, bool launcher)[]
+        {
+            (Path.Combine(windows, "pyw.exe"), true),
+            (Path.Combine(local, "Programs", "Python", "Launcher", "pyw.exe"), true),
+            (Path.Combine(programFiles, "Python", "Launcher", "pyw.exe"), true),
+        };
+        foreach (var candidate in candidates)
+        {
+            if (File.Exists(candidate.path))
+                return new PythonStart(candidate.path, candidate.launcher);
+        }
+
+        foreach (var pythonw in EnumeratePythonw())
+        {
+            if (!File.Exists(pythonw))
+                continue;
+            var launcher = Path.GetFileName(pythonw).Equals("pyw.exe", StringComparison.OrdinalIgnoreCase);
+            return new PythonStart(pythonw, launcher);
+        }
+
+        throw new InvalidOperationException("Не найден Python. Установите Python 3 и запустите mTorrent ещё раз.");
+    }
+
+    static IEnumerable<string> EnumeratePythonw()
+    {
+        var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var roots = new[]
+        {
+            Path.Combine(local, "Programs", "Python"),
+            Path.Combine(local, "Python"),
+            @"C:\",
+        };
+        foreach (var root in roots)
+        {
+            if (!Directory.Exists(root))
+                continue;
+            IEnumerable<string> dirs;
+            try
+            {
+                dirs = Directory.GetDirectories(root, "Python3*");
+            }
+            catch
+            {
+                continue;
+            }
+            foreach (var dir in dirs)
+                yield return Path.Combine(dir, "pythonw.exe");
+        }
+
+        var path = Environment.GetEnvironmentVariable("PATH") ?? "";
+        foreach (var part in path.Split(Path.PathSeparator))
+        {
+            if (string.IsNullOrWhiteSpace(part))
+                continue;
+            if (part.IndexOf("WindowsApps", StringComparison.OrdinalIgnoreCase) >= 0)
+                continue;
+            yield return Path.Combine(part.Trim(), "pythonw.exe");
+            yield return Path.Combine(part.Trim(), "pyw.exe");
+        }
     }
 
     static bool Ping(int port)

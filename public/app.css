@@ -106,6 +106,103 @@ button.tool.text {
 
 .search input:focus { border-color: #0078d7; outline: none; }
 
+.queuebar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 4px 8px;
+  background: #f4f7fb;
+  border-bottom: 1px solid #d3dce8;
+  user-select: none;
+}
+
+.queuebar-label {
+  flex: 0 0 auto;
+  font-weight: 700;
+  color: #1a4f8b;
+}
+
+.queuebar-list {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  overflow-x: auto;
+}
+
+.queuebar-meta {
+  flex: 0 0 auto;
+  color: #666;
+  white-space: nowrap;
+}
+
+.qitem {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 240px;
+  height: 24px;
+  padding: 0 8px 0 3px;
+  border: 1px solid #c5d4e8;
+  border-radius: 2px;
+  background: #fff;
+  color: #1a1a1a;
+}
+
+.qitem:hover { border-color: #0078d7; }
+
+.qitem.run {
+  background: #e7f6ea;
+  border-color: #8fd19e;
+}
+
+.qitem.paused { color: #666; }
+
+.qitem.current { box-shadow: inset 0 0 0 1px #0078d7; }
+
+.qpos {
+  flex: 0 0 auto;
+  min-width: 16px;
+  height: 16px;
+  line-height: 16px;
+  padding: 0 3px;
+  text-align: center;
+  background: #d6e4f5;
+  color: #1a4f8b;
+  font-weight: 700;
+}
+
+.qitem.run .qpos {
+  background: #2f9e44;
+  color: #fff;
+}
+
+.qname {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.qbadge {
+  display: inline-block;
+  min-width: 14px;
+  margin-right: 6px;
+  padding: 0 4px;
+  line-height: 14px;
+  text-align: center;
+  background: #d6e4f5;
+  color: #1a4f8b;
+  font-weight: 700;
+}
+
+.qbadge.run {
+  background: #2f9e44;
+  color: #fff;
+}
+
 .split {
   flex: 1;
   min-height: 0;
@@ -117,6 +214,7 @@ button.tool.text {
   flex: 1 1 62%;
   min-height: 90px;
   overflow: auto;
+  overflow-anchor: none;
   background: #fff;
   position: relative;
 }
@@ -179,6 +277,7 @@ button.tool.text {
   position: absolute;
   inset: 0;
   overflow: auto;
+  overflow-anchor: none;
   background: #fff;
 }
 
@@ -281,8 +380,8 @@ tr.skipped { color: #8a8a8a; }
   padding: 0 4px;
 }
 
-.status.down { color: #0f3d1c; background: #e7f6ea; }
-.status.down::before { background: #8fd19e; }
+.status.down { color: #2a3d08; background: #e8f6b8; }
+.status.down::before { background: #b6e04a; }
 .status.stalled { color: #6a4b00; background: #fff6df; }
 .status.stalled::before { background: #f6d98a; }
 .status.paused { color: #333; background: #f0f0f0; }
@@ -291,10 +390,12 @@ tr.skipped { color: #8a8a8a; }
 .status.check::before { background: #ffe08a; }
 .status.seed { background: #2f9e44; }
 .status.seed::before { width: 100%; background: #2f9e44; }
-.status.seed-idle { background: #7c2b2b; }
-.status.seed-idle::before { width: 100%; background: #7c2b2b; }
-.status.queue { background: #43b35a; }
-.status.queue::before { width: 100%; background: #43b35a; }
+.status.seed-idle { background: #1b5e20; }
+.status.seed-idle::before { width: 100%; background: #1b5e20; }
+.status.queue { color: #163a66; background: #e4edf8; }
+.status.queue::before { background: #a9c3e4; }
+.status.partial { color: #1d4d3a; background: #dcefe4; }
+.status.partial::before { background: #8fbfa3; }
 .status.error { background: #e07a2f; }
 .status.error::before { width: 100%; background: #e07a2f; }
 .status.meta { background: #3d8bfd; }
@@ -302,6 +403,15 @@ tr.skipped { color: #8a8a8a; }
 
 tr.selected .status,
 tr.selected:hover .status { box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.35); }
+
+#torrent-body tr.selected .qbadge,
+#torrent-body tr.selected .qbadge.run {
+  background: #fff;
+  color: #0b3f86;
+}
+
+#torrent-body tr.queue-wait td:first-child { box-shadow: inset 3px 0 0 #5b8ec9; }
+#torrent-body tr.queue-run td:first-child { box-shadow: inset 3px 0 0 #2f9e44; }
 
 .bar {
   position: relative;
@@ -453,6 +563,12 @@ textarea {
 }
 
 .menu button:hover { background: #0078d7; color: #fff; }
+.menu button:disabled,
+.menu button:disabled:hover {
+  color: #9a9a9a;
+  background: none;
+  cursor: default;
+}
 .menu hr { border: 0; border-top: 1px solid #e5e5e5; margin: 4px 0; }
 
 .drop {
